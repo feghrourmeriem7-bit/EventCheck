@@ -1,6 +1,10 @@
 Django==6.1.4
 djangorestframework==3.18.3
+djangorestframework-simplejwt==5.5.1
 python-dotenv==1.2.4
 
 # PostgreSQL driver. Required when DATABASE_URL or DB_* selects the postgresql engine.
 psycopg[binary]==3.3.10
+argon2-cffi==25.1.0
+pytest==9.2.0
+pytest-django==4.14.0
