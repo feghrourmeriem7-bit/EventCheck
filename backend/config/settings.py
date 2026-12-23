@@ -113,20 +113,26 @@ def _postgres_config_from_url(database_url):
         raise ImproperlyConfigured(
             "DATABASE_URL must use the postgres or postgresql scheme."
         )
+    if not parsed.hostname:
+        raise ImproperlyConfigured("DATABASE_URL must include a hostname.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ImproperlyConfigured("DATABASE_URL contains an invalid port.") from exc
     name = unquote(parsed.path.lstrip("/"))
     if not name:
         raise ImproperlyConfigured("DATABASE_URL must include a database name.")
     options = {}
     for key, values in parse_qs(parsed.query, keep_blank_values=True).items():
         if values:
-            options[key] = unquote(values[-1])
+            options[key] = values[-1]
     config = {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": name,
         "USER": unquote(parsed.username) if parsed.username else "",
         "PASSWORD": unquote(parsed.password) if parsed.password else "",
-        "HOST": parsed.hostname or "",
-        "PORT": str(parsed.port or ""),
+        "HOST": parsed.hostname,
+        "PORT": str(port or ""),
     }
     if options:
         config["OPTIONS"] = options
@@ -143,8 +149,22 @@ def _database_from_env():
     db_password = os.environ.get("DB_PASSWORD", "")
     db_host = os.environ.get("DB_HOST", "").strip()
     db_port = os.environ.get("DB_PORT", "").strip()
-    if any([db_name, db_user, db_password, db_host, db_port]):
-        return {
+    db_sslmode = os.environ.get("DB_SSLMODE", "").strip()
+    if any([db_name, db_user, db_password, db_host, db_port, db_sslmode]):
+        missing = [
+            name
+            for name, value in (
+                ("DB_NAME", db_name),
+                ("DB_USER", db_user),
+                ("DB_HOST", db_host),
+            )
+            if not value
+        ]
+        if missing:
+            raise ImproperlyConfigured(
+                f"Incomplete PostgreSQL configuration; missing: {', '.join(missing)}."
+            )
+        config = {
             "ENGINE": "django.db.backends.postgresql",
             "NAME": db_name,
             "USER": db_user,
@@ -152,11 +172,19 @@ def _database_from_env():
             "HOST": db_host,
             "PORT": db_port or "5432",
         }
+        if db_sslmode:
+            config["OPTIONS"] = {"sslmode": db_sslmode}
+        return config
 
-    return {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
-    }
+    if DEBUG:
+        return {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "db.sqlite3",
+        }
+
+    raise ImproperlyConfigured(
+        "DATABASE_URL or DB_NAME/DB_USER/DB_HOST must be set when DEBUG is False."
+    )
 
 
 DATABASES = {
