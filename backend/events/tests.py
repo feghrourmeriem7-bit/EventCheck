@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -1043,7 +1043,11 @@ class EventAPITests(TestCase):
     def test_student_sees_only_published_events(self):
         response = self.client_for(self.student).get(self.list_url)
         self.assertEqual(response.status_code, 200)
-        ids = {item["id"] for item in response.data}
+        self.assertEqual(
+            set(response.data.keys()),
+            {"count", "next", "previous", "results"},
+        )
+        ids = {item["id"] for item in response.data["results"]}
         self.assertEqual(
             ids,
             {self.published_own.id, self.published_other.id},
@@ -1052,7 +1056,7 @@ class EventAPITests(TestCase):
     def test_organizer_sees_published_and_own_events(self):
         response = self.client_for(self.organizer).get(self.list_url)
         self.assertEqual(response.status_code, 200)
-        ids = {item["id"] for item in response.data}
+        ids = {item["id"] for item in response.data["results"]}
         self.assertEqual(
             ids,
             {
@@ -1067,7 +1071,7 @@ class EventAPITests(TestCase):
     def test_organizer_does_not_see_another_organizers_unpublished_events(self):
         response = self.client_for(self.organizer).get(self.list_url)
         self.assertEqual(response.status_code, 200)
-        ids = {item["id"] for item in response.data}
+        ids = {item["id"] for item in response.data["results"]}
         self.assertNotIn(self.draft_other.id, ids)
         self.assertNotIn(self.cancelled_other.id, ids)
         self.assertIn(self.published_other.id, ids)
@@ -1500,3 +1504,569 @@ class EventAPITests(TestCase):
                     format="json",
                 )
                 self.assertEqual(response.status_code, 404)
+
+
+class EventListFilteringTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="filter-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="filter-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="filter-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.day1 = timezone.localdate() + timedelta(days=30)
+        cls.day2 = cls.day1 + timedelta(days=1)
+        cls.day3 = cls.day1 + timedelta(days=2)
+        cls.day4 = cls.day1 + timedelta(days=3)
+        cls.day5 = cls.day1 + timedelta(days=4)
+        cls.day6 = cls.day1 + timedelta(days=5)
+        cls.day7 = cls.day1 + timedelta(days=6)
+        cls.list_url = reverse("event-list")
+
+        cls.published_hackathon = cls.create_event(
+            cls.organizer,
+            "Hackathon Bejaia",
+            Event.Status.PUBLISHED,
+            city="Bejaia",
+            day=cls.day1,
+        )
+        cls.draft_hackathon = cls.create_event(
+            cls.organizer,
+            "Hackathon Draft",
+            Event.Status.DRAFT,
+            city="Bejaia",
+            day=cls.day2,
+        )
+        cls.published_music = cls.create_event(
+            cls.organizer,
+            "Campus Music Night",
+            Event.Status.PUBLISHED,
+            city="Algiers",
+            day=cls.day3,
+        )
+        cls.published_other = cls.create_event(
+            cls.other_organizer,
+            "City Marathon",
+            Event.Status.PUBLISHED,
+            city="Bejaia",
+            day=cls.day4,
+        )
+        cls.cancelled_workshop = cls.create_event(
+            cls.organizer,
+            "Hackathon Workshop",
+            Event.Status.CANCELLED,
+            city="Algiers",
+            day=cls.day5,
+        )
+        cls.draft_other = cls.create_event(
+            cls.other_organizer,
+            "Hackathon Secret",
+            Event.Status.DRAFT,
+            city="Bejaia",
+            day=cls.day6,
+        )
+        cls.completed_other = cls.create_event(
+            cls.other_organizer,
+            "Hackathon Archive",
+            Event.Status.COMPLETED,
+            city="Bejaia",
+            day=cls.day7,
+        )
+
+    @classmethod
+    def make_datetime(cls, day):
+        return timezone.make_aware(
+            datetime.combine(day, time(12, 0)),
+            timezone.get_current_timezone(),
+        )
+
+    @classmethod
+    def create_event(
+        cls,
+        organizer,
+        title,
+        status_value,
+        *,
+        city,
+        day,
+        **overrides,
+    ):
+        start = cls.make_datetime(day)
+        data = {
+            "organizer": organizer,
+            "title": title,
+            "location": "Main Hall",
+            "city": city,
+            "start_date": start,
+            "end_date": start + timedelta(hours=3),
+            "status": status_value,
+        }
+        data.update(overrides)
+        event = Event(**data)
+        event.full_clean()
+        event.save()
+        return event
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def result_ids(self, response):
+        return [item["id"] for item in response.data["results"]]
+
+    def test_student_list_only_contains_published_events(self):
+        response = self.client_for(self.student).get(self.list_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [
+                self.published_hackathon.id,
+                self.published_music.id,
+                self.published_other.id,
+            ],
+        )
+        self.assertEqual(response.data["count"], 3)
+
+    def test_search_matches_title_case_insensitively(self):
+        client = self.client_for(self.student)
+        for query in ("hackathon", "HACKATHON", "HaCkAtHoN"):
+            with self.subTest(query=query):
+                response = client.get(self.list_url, {"search": query})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    self.result_ids(response),
+                    [self.published_hackathon.id],
+                )
+                self.assertEqual(response.data["count"], 1)
+
+    def test_search_does_not_expose_unpublished_events(self):
+        response = self.client_for(self.organizer).get(
+            self.list_url,
+            {"search": "hackathon"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [
+                self.published_hackathon.id,
+                self.draft_hackathon.id,
+                self.cancelled_workshop.id,
+            ],
+        )
+
+    def test_search_with_no_matching_title_returns_empty_results(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"search": "no-such-title"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+        self.assertIsNone(response.data["next"])
+        self.assertIsNone(response.data["previous"])
+
+    def test_city_filter_is_case_insensitive(self):
+        client = self.client_for(self.student)
+        for city in ("Bejaia", "bejaia", "BEJAIA"):
+            with self.subTest(city=city):
+                response = client.get(self.list_url, {"city": city})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    self.result_ids(response),
+                    [
+                        self.published_hackathon.id,
+                        self.published_other.id,
+                    ],
+                )
+
+    def test_city_filter_preserves_organizer_visibility(self):
+        response = self.client_for(self.organizer).get(
+            self.list_url,
+            {"city": "Bejaia"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [
+                self.published_hackathon.id,
+                self.draft_hackathon.id,
+                self.published_other.id,
+            ],
+        )
+
+    def test_date_from_filters_start_date_inclusively(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"date_from": self.day3.isoformat()},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [self.published_music.id, self.published_other.id],
+        )
+
+    def test_date_to_filters_start_date_inclusively(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"date_to": self.day4.isoformat()},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [
+                self.published_hackathon.id,
+                self.published_music.id,
+                self.published_other.id,
+            ],
+        )
+
+    def test_combined_date_range_filters_start_date(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {
+                "date_from": self.day1.isoformat(),
+                "date_to": self.day2.isoformat(),
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [self.published_hackathon.id],
+        )
+
+    def test_invalid_date_formats_return_400(self):
+        client = self.client_for(self.student)
+        cases = [
+            ("date_from", "not-a-date"),
+            ("date_to", "2027-13-40"),
+            ("date_from", "2027-1-1"),
+        ]
+        for field_name, value in cases:
+            with self.subTest(field=field_name, value=value):
+                response = client.get(self.list_url, {field_name: value})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field_name, response.data)
+
+    def test_reversed_date_range_returns_400(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {
+                "date_from": self.day5.isoformat(),
+                "date_to": self.day1.isoformat(),
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("date_to", response.data)
+
+    def test_organizer_can_filter_by_own_status(self):
+        client = self.client_for(self.organizer)
+        cases = [
+            (Event.Status.PUBLISHED, [
+                self.published_hackathon.id,
+                self.published_music.id,
+                self.published_other.id,
+            ]),
+            (Event.Status.DRAFT, [self.draft_hackathon.id]),
+            (Event.Status.CANCELLED, [self.cancelled_workshop.id]),
+            (Event.Status.COMPLETED, []),
+        ]
+        for status_value, expected_ids in cases:
+            with self.subTest(status=status_value):
+                response = client.get(
+                    self.list_url,
+                    {"status": status_value},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(self.result_ids(response), expected_ids)
+
+    def test_organizer_status_filter_does_not_reveal_other_unpublished(self):
+        response = self.client_for(self.organizer).get(
+            self.list_url,
+            {"status": Event.Status.DRAFT},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [self.draft_hackathon.id],
+        )
+        self.assertNotIn(self.draft_other.id, self.result_ids(response))
+        self.assertNotIn(
+            self.completed_other.id,
+            self.result_ids(response),
+        )
+
+    def test_student_requesting_draft_gets_no_unpublished_events(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"status": Event.Status.DRAFT},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+
+    def test_student_requesting_cancelled_gets_no_unpublished_events(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"status": Event.Status.CANCELLED},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+
+    def test_invalid_status_returns_400(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"status": "INVALID"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("status", response.data)
+
+    def test_empty_filter_values_are_ignored(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {
+                "search": "",
+                "city": "",
+                "date_from": "",
+                "date_to": "",
+                "status": "",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 3)
+
+    def test_combined_filters_return_matching_visible_events(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {
+                "search": "hackathon",
+                "city": "BEJAIA",
+                "date_from": self.day1.isoformat(),
+                "date_to": self.day2.isoformat(),
+                "status": Event.Status.PUBLISHED,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(
+            self.result_ids(response),
+            [self.published_hackathon.id],
+        )
+
+    def test_combined_filters_preserve_organizer_permissions(self):
+        response = self.client_for(self.organizer).get(
+            self.list_url,
+            {
+                "search": "hackathon",
+                "city": "bejaia",
+                "status": Event.Status.DRAFT,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [self.draft_hackathon.id],
+        )
+
+    def test_filters_combine_with_pagination(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {
+                "city": "Bejaia",
+                "page_size": 1,
+                "page": 2,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 2)
+        self.assertEqual(
+            self.result_ids(response),
+            [self.published_other.id],
+        )
+        self.assertIsNotNone(response.data["previous"])
+        self.assertIsNone(response.data["next"])
+
+
+class EventListPaginationTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="pagination-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="pagination-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="pagination-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.list_url = reverse("event-list")
+        base_start = timezone.now() + timedelta(days=30)
+        base_end = base_start + timedelta(hours=3)
+
+        cls.published_events = []
+        for index in range(55):
+            event = Event.objects.create(
+                organizer=cls.organizer,
+                title=f"Published Event {index:02d}",
+                location="Main Hall",
+                start_date=base_start + timedelta(minutes=index),
+                end_date=base_end + timedelta(minutes=index),
+                status=Event.Status.PUBLISHED,
+            )
+            cls.published_events.append(event)
+        cls.draft_other = Event.objects.create(
+            organizer=cls.other_organizer,
+            title="Hidden Draft Event",
+            location="Main Hall",
+            start_date=base_start,
+            end_date=base_end,
+            status=Event.Status.DRAFT,
+        )
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def result_ids(self, response):
+        return [item["id"] for item in response.data["results"]]
+
+    def test_default_page_size_is_10(self):
+        response = self.client_for(self.student).get(self.list_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            set(response.data.keys()),
+            {"count", "next", "previous", "results"},
+        )
+        self.assertEqual(response.data["count"], 55)
+        self.assertEqual(len(response.data["results"]), 10)
+        self.assertEqual(
+            self.result_ids(response),
+            [event.id for event in self.published_events[:10]],
+        )
+        self.assertIsNotNone(response.data["next"])
+        self.assertIsNone(response.data["previous"])
+
+    def test_custom_page_size_is_supported(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"page_size": 5},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["results"]), 5)
+        self.assertEqual(response.data["count"], 55)
+        self.assertEqual(
+            self.result_ids(response),
+            [event.id for event in self.published_events[:5]],
+        )
+        self.assertIsNotNone(response.data["next"])
+
+    def test_page_size_is_capped_at_50(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"page_size": 100},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["results"]), 50)
+        self.assertEqual(response.data["count"], 55)
+        self.assertEqual(
+            self.result_ids(response),
+            [event.id for event in self.published_events[:50]],
+        )
+        self.assertIsNotNone(response.data["next"])
+
+    def test_multiple_pages_return_deterministic_slices(self):
+        client = self.client_for(self.student)
+        response = client.get(
+            self.list_url,
+            {"page": 2, "page_size": 10},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(response),
+            [event.id for event in self.published_events[10:20]],
+        )
+        self.assertIsNotNone(response.data["previous"])
+        self.assertIsNotNone(response.data["next"])
+
+        last_page = client.get(
+            self.list_url,
+            {"page": 6, "page_size": 10},
+        )
+        self.assertEqual(last_page.status_code, 200)
+        self.assertEqual(
+            self.result_ids(last_page),
+            [event.id for event in self.published_events[50:55]],
+        )
+        self.assertIsNotNone(last_page.data["previous"])
+        self.assertIsNone(last_page.data["next"])
+
+    def test_empty_results_return_empty_page_metadata(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"search": "no-matching-event"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {
+                "count": 0,
+                "next": None,
+                "previous": None,
+                "results": [],
+            },
+        )
+
+    def test_invalid_page_numbers_return_400(self):
+        client = self.client_for(self.student)
+        for page in ("abc", "0", "-1", "999"):
+            with self.subTest(page=page):
+                response = client.get(self.list_url, {"page": page})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("page", response.data)
+
+    def test_invalid_page_sizes_return_400(self):
+        client = self.client_for(self.student)
+        for page_size in ("abc", "0", "-5"):
+            with self.subTest(page_size=page_size):
+                response = client.get(
+                    self.list_url,
+                    {"page_size": page_size},
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("page_size", response.data)
+
+    def test_pagination_applies_after_permission_filtering(self):
+        response = self.client_for(self.student).get(
+            self.list_url,
+            {"page_size": 50},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 55)
+        self.assertNotIn(self.draft_other.id, self.result_ids(response))
+
+        organizer_draft_response = self.client_for(
+            self.other_organizer
+        ).get(self.list_url, {"status": Event.Status.DRAFT})
+        self.assertEqual(organizer_draft_response.status_code, 200)
+        self.assertEqual(
+            self.result_ids(organizer_draft_response),
+            [self.draft_other.id],
+        )
