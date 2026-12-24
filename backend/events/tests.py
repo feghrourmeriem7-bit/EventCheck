@@ -8,7 +8,9 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase
+from django.urls import reverse
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from users.models import User
 
@@ -910,3 +912,591 @@ class EventUpdateSerializerTests(TestCase):
         for field_name, expected in original_values.items():
             with self.subTest(field=field_name):
                 self.assertEqual(getattr(event, field_name), expected)
+
+
+class EventAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="api-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="api-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="api-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+        cls.list_url = reverse("event-list")
+
+        cls.published_own = cls.create_event(
+            cls.organizer,
+            "Published Own",
+            Event.Status.PUBLISHED,
+        )
+        cls.draft_own = cls.create_event(
+            cls.organizer,
+            "Draft Own",
+            Event.Status.DRAFT,
+        )
+        cls.cancelled_own = cls.create_event(
+            cls.organizer,
+            "Cancelled Own",
+            Event.Status.CANCELLED,
+        )
+        cls.completed_own = cls.create_event(
+            cls.organizer,
+            "Completed Own",
+            Event.Status.COMPLETED,
+        )
+        cls.published_other = cls.create_event(
+            cls.other_organizer,
+            "Published Other",
+            Event.Status.PUBLISHED,
+        )
+        cls.draft_other = cls.create_event(
+            cls.other_organizer,
+            "Draft Other",
+            Event.Status.DRAFT,
+        )
+        cls.cancelled_other = cls.create_event(
+            cls.other_organizer,
+            "Cancelled Other",
+            Event.Status.CANCELLED,
+        )
+
+    @classmethod
+    def create_event(cls, organizer, title, status_value, **overrides):
+        data = {
+            "organizer": organizer,
+            "title": title,
+            "location": "Main Hall",
+            "start_date": cls.start,
+            "end_date": cls.end,
+            "status": status_value,
+        }
+        data.update(overrides)
+        event = Event(**data)
+        event.full_clean()
+        event.save()
+        return event
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def event_payload(self, **overrides):
+        data = {
+            "title": "Created Event",
+            "location": "Main Hall",
+            "start_date": self.start.isoformat(),
+            "end_date": self.end.isoformat(),
+        }
+        data.update(overrides)
+        return data
+
+    def detail_url(self, event_or_pk):
+        pk = (
+            event_or_pk.pk
+            if hasattr(event_or_pk, "pk")
+            else event_or_pk
+        )
+        return reverse("event-detail", kwargs={"pk": pk})
+
+    def test_anonymous_user_cannot_access_event_endpoints(self):
+        client = self.client_for()
+        event = self.published_own
+        detail_url = self.detail_url(event)
+        initial_count = Event.objects.count()
+        requests = [
+            ("get", self.list_url, None),
+            ("get", detail_url, None),
+            ("post", self.list_url, self.event_payload()),
+            ("put", detail_url, self.event_payload()),
+            ("patch", detail_url, {"title": "Changed"}),
+        ]
+        for method, url, data in requests:
+            with self.subTest(method=method, url=url):
+                if data is None:
+                    response = getattr(client, method)(url)
+                else:
+                    response = getattr(client, method)(
+                        url,
+                        data,
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, 401)
+        self.assertEqual(Event.objects.count(), initial_count)
+        event.refresh_from_db()
+        self.assertEqual(event.title, "Published Own")
+        self.assertEqual(event.status, Event.Status.PUBLISHED)
+
+    def test_student_sees_only_published_events(self):
+        response = self.client_for(self.student).get(self.list_url)
+        self.assertEqual(response.status_code, 200)
+        ids = {item["id"] for item in response.data}
+        self.assertEqual(
+            ids,
+            {self.published_own.id, self.published_other.id},
+        )
+
+    def test_organizer_sees_published_and_own_events(self):
+        response = self.client_for(self.organizer).get(self.list_url)
+        self.assertEqual(response.status_code, 200)
+        ids = {item["id"] for item in response.data}
+        self.assertEqual(
+            ids,
+            {
+                self.published_own.id,
+                self.draft_own.id,
+                self.cancelled_own.id,
+                self.completed_own.id,
+                self.published_other.id,
+            },
+        )
+
+    def test_organizer_does_not_see_another_organizers_unpublished_events(self):
+        response = self.client_for(self.organizer).get(self.list_url)
+        self.assertEqual(response.status_code, 200)
+        ids = {item["id"] for item in response.data}
+        self.assertNotIn(self.draft_other.id, ids)
+        self.assertNotIn(self.cancelled_other.id, ids)
+        self.assertIn(self.published_other.id, ids)
+
+    def test_organizer_can_create_event(self):
+        deadline = self.start - timedelta(days=1)
+        payload = self.event_payload(
+            title="Created Event",
+            description="Created description",
+            address="12 University Road",
+            city="Algiers",
+            country="Algeria",
+            latitude="36.753800",
+            longitude="3.058800",
+            image_url="https://example.com/created.jpg",
+            registration_deadline=deadline.isoformat(),
+            is_outdoor=True,
+        )
+        response = self.client_for(self.organizer).post(
+            self.list_url,
+            payload,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        event = Event.objects.get(pk=response.data["id"])
+        self.assertEqual(event.organizer, self.organizer)
+        self.assertEqual(event.status, Event.Status.DRAFT)
+        self.assertEqual(event.title, "Created Event")
+        self.assertEqual(event.description, "Created description")
+        self.assertEqual(event.address, "12 University Road")
+        self.assertEqual(event.city, "Algiers")
+        self.assertEqual(event.country, "Algeria")
+        self.assertEqual(event.latitude, Decimal("36.753800"))
+        self.assertEqual(event.longitude, Decimal("3.058800"))
+        self.assertEqual(event.image_url, "https://example.com/created.jpg")
+        self.assertEqual(event.registration_deadline, deadline)
+        self.assertTrue(event.is_outdoor)
+        self.assertEqual(response.data["organizer"], self.organizer.id)
+        self.assertEqual(response.data["status"], Event.Status.DRAFT)
+
+    def test_student_cannot_create_event(self):
+        initial_count = Event.objects.count()
+        response = self.client_for(self.student).post(
+            self.list_url,
+            self.event_payload(),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Event.objects.count(), initial_count)
+
+    def test_organizer_is_assigned_from_authenticated_request(self):
+        response = self.client_for(self.organizer).post(
+            self.list_url,
+            self.event_payload(),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        event = Event.objects.get(pk=response.data["id"])
+        self.assertEqual(event.organizer, self.organizer)
+
+    def test_client_cannot_choose_another_organizer(self):
+        initial_count = Event.objects.count()
+        response = self.client_for(self.organizer).post(
+            self.list_url,
+            self.event_payload(organizer=self.other_organizer.id),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("organizer", response.data)
+        self.assertEqual(Event.objects.count(), initial_count)
+
+    def test_client_cannot_set_event_status(self):
+        initial_count = Event.objects.count()
+        response = self.client_for(self.organizer).post(
+            self.list_url,
+            self.event_payload(status=Event.Status.PUBLISHED),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("status", response.data)
+        self.assertEqual(Event.objects.count(), initial_count)
+
+    def test_create_rejects_invalid_dates(self):
+        initial_count = Event.objects.count()
+        invalid_end_dates = [
+            self.start.isoformat(),
+            (self.start - timedelta(seconds=1)).isoformat(),
+        ]
+        for end_date in invalid_end_dates:
+            with self.subTest(end_date=end_date):
+                response = self.client_for(self.organizer).post(
+                    self.list_url,
+                    self.event_payload(end_date=end_date),
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("end_date", response.data)
+        self.assertEqual(Event.objects.count(), initial_count)
+
+    def test_create_rejects_invalid_registration_deadline(self):
+        initial_count = Event.objects.count()
+        response = self.client_for(self.organizer).post(
+            self.list_url,
+            self.event_payload(
+                registration_deadline=(
+                    self.start + timedelta(seconds=1)
+                ).isoformat()
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("registration_deadline", response.data)
+        self.assertEqual(Event.objects.count(), initial_count)
+
+    def test_authorized_users_can_retrieve_visible_events(self):
+        student_client = self.client_for(self.student)
+        organizer_client = self.client_for(self.organizer)
+        cases = [
+            (student_client, self.published_own),
+            (student_client, self.published_other),
+            (organizer_client, self.published_other),
+            (organizer_client, self.draft_own),
+            (organizer_client, self.cancelled_own),
+            (organizer_client, self.published_own),
+        ]
+        for client, event in cases:
+            with self.subTest(event=event.title):
+                response = client.get(self.detail_url(event))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["id"], event.id)
+                self.assertEqual(response.data["title"], event.title)
+
+    def test_student_gets_404_for_unpublished_events(self):
+        client = self.client_for(self.student)
+        for event in (
+            self.draft_own,
+            self.cancelled_own,
+            self.completed_own,
+            self.draft_other,
+            self.cancelled_other,
+        ):
+            with self.subTest(event=event.title):
+                response = client.get(self.detail_url(event))
+                self.assertEqual(response.status_code, 404)
+
+    def test_organizer_gets_404_for_another_organizers_unpublished_events(self):
+        client = self.client_for(self.organizer)
+        for event in (self.draft_other, self.cancelled_other):
+            with self.subTest(event=event.title):
+                response = client.get(self.detail_url(event))
+                self.assertEqual(response.status_code, 404)
+
+    def test_nonexistent_event_returns_404(self):
+        url = reverse("event-detail", kwargs={"pk": 999999})
+        for user in (self.student, self.organizer):
+            with self.subTest(user=user.email):
+                response = self.client_for(user).get(url)
+                self.assertEqual(response.status_code, 404)
+
+    def test_owner_can_update_event_with_put(self):
+        event = self.create_event(
+            self.organizer,
+            "Original Title",
+            Event.Status.DRAFT,
+        )
+        new_start = self.start + timedelta(days=1)
+        new_end = self.end + timedelta(days=1)
+        response = self.client_for(self.organizer).put(
+            self.detail_url(event),
+            self.event_payload(
+                title="Updated Title",
+                location="New Hall",
+                description="Updated description",
+                start_date=new_start.isoformat(),
+                end_date=new_end.isoformat(),
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        event.refresh_from_db()
+        self.assertEqual(event.title, "Updated Title")
+        self.assertEqual(event.location, "New Hall")
+        self.assertEqual(event.description, "Updated description")
+        self.assertEqual(event.start_date, new_start)
+        self.assertEqual(event.end_date, new_end)
+        self.assertEqual(event.organizer, self.organizer)
+        self.assertEqual(event.status, Event.Status.DRAFT)
+        self.assertEqual(response.data["id"], event.id)
+        self.assertEqual(response.data["title"], "Updated Title")
+
+    def test_owner_can_partially_update_event_with_patch(self):
+        deadline = self.start - timedelta(days=1)
+        event = self.create_event(
+            self.organizer,
+            "Original Title",
+            Event.Status.DRAFT,
+            description="Original description",
+            address="Original address",
+            city="Algiers",
+            country="Algeria",
+            latitude=Decimal("36.753800"),
+            longitude=Decimal("3.058800"),
+            image_url="https://example.com/original.jpg",
+            registration_deadline=deadline,
+            is_outdoor=True,
+        )
+        original_values = {
+            "description": event.description,
+            "location": event.location,
+            "address": event.address,
+            "city": event.city,
+            "country": event.country,
+            "latitude": event.latitude,
+            "longitude": event.longitude,
+            "image_url": event.image_url,
+            "start_date": event.start_date,
+            "end_date": event.end_date,
+            "registration_deadline": event.registration_deadline,
+            "is_outdoor": event.is_outdoor,
+            "status": event.status,
+            "organizer_id": event.organizer_id,
+        }
+        response = self.client_for(self.organizer).patch(
+            self.detail_url(event),
+            {"title": "Patched Title"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        event.refresh_from_db()
+        self.assertEqual(event.title, "Patched Title")
+        for field_name, expected in original_values.items():
+            with self.subTest(field=field_name):
+                self.assertEqual(getattr(event, field_name), expected)
+
+    def test_student_cannot_update_published_event(self):
+        event = self.published_own
+        original_title = event.title
+        client = self.client_for(self.student)
+        requests = [
+            (
+                "put",
+                self.event_payload(title="Student Updated"),
+            ),
+            (
+                "patch",
+                {"title": "Student Updated"},
+            ),
+        ]
+        for method, payload in requests:
+            with self.subTest(method=method):
+                response = getattr(client, method)(
+                    self.detail_url(event),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 403)
+        event.refresh_from_db()
+        self.assertEqual(event.title, original_title)
+
+    def test_student_gets_404_when_updating_unpublished_event(self):
+        event = self.draft_own
+        original_title = event.title
+        response = self.client_for(self.student).patch(
+            self.detail_url(event),
+            {"title": "Student Updated"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 404)
+        event.refresh_from_db()
+        self.assertEqual(event.title, original_title)
+
+    def test_another_organizer_cannot_update_event(self):
+        published_event = self.published_own
+        original_title = published_event.title
+        client = self.client_for(self.other_organizer)
+        requests = [
+            (
+                "put",
+                self.event_payload(title="Other Organizer Updated"),
+            ),
+            (
+                "patch",
+                {"title": "Other Organizer Updated"},
+            ),
+        ]
+        for method, payload in requests:
+            with self.subTest(method=method, status="published"):
+                response = getattr(client, method)(
+                    self.detail_url(published_event),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 403)
+
+        draft_event = self.draft_own
+        original_draft_title = draft_event.title
+        response = client.patch(
+            self.detail_url(draft_event),
+            {"title": "Other Organizer Updated"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 404)
+
+        published_event.refresh_from_db()
+        self.assertEqual(published_event.title, original_title)
+        draft_event.refresh_from_db()
+        self.assertEqual(draft_event.title, original_draft_title)
+
+    def test_invalid_updates_are_rejected_and_not_persisted(self):
+        event = self.create_event(
+            self.organizer,
+            "Original Title",
+            Event.Status.DRAFT,
+        )
+        original_start = event.start_date
+        original_end = event.end_date
+        client = self.client_for(self.organizer)
+        cases = [
+            (
+                "patch",
+                "end_date",
+                {"end_date": self.start.isoformat()},
+            ),
+            (
+                "patch",
+                "end_date",
+                {"start_date": (self.end + timedelta(hours=1)).isoformat()},
+            ),
+            (
+                "patch",
+                "registration_deadline",
+                {
+                    "registration_deadline": (
+                        self.start + timedelta(seconds=1)
+                    ).isoformat()
+                },
+            ),
+            (
+                "put",
+                "end_date",
+                self.event_payload(end_date=self.start.isoformat()),
+            ),
+        ]
+        for method, error_field, payload in cases:
+            with self.subTest(method=method, error_field=error_field):
+                response = getattr(client, method)(
+                    self.detail_url(event),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(error_field, response.data)
+                event.refresh_from_db()
+                self.assertEqual(event.title, "Original Title")
+                self.assertEqual(event.start_date, original_start)
+                self.assertEqual(event.end_date, original_end)
+                self.assertIsNone(event.registration_deadline)
+
+    def test_protected_fields_remain_rejected_on_update(self):
+        event = self.create_event(
+            self.organizer,
+            "Original Title",
+            Event.Status.DRAFT,
+        )
+        original_values = {
+            "organizer_id": event.organizer_id,
+            "status": event.status,
+            "id": event.id,
+            "created_at": event.created_at,
+            "updated_at": event.updated_at,
+            "title": event.title,
+        }
+        protected_payload = {
+            "organizer": self.other_organizer.id,
+            "status": Event.Status.PUBLISHED,
+            "id": 999999,
+            "created_at": "2000-01-01T00:00:00Z",
+            "updated_at": "2000-01-01T00:00:00Z",
+        }
+        client = self.client_for(self.organizer)
+        requests = [
+            (
+                "patch",
+                {"title": "Updated Title", **protected_payload},
+            ),
+            (
+                "put",
+                self.event_payload(
+                    title="Updated Title",
+                    **protected_payload,
+                ),
+            ),
+        ]
+        for method, payload in requests:
+            with self.subTest(method=method):
+                response = getattr(client, method)(
+                    self.detail_url(event),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                for field_name in (
+                    "organizer",
+                    "status",
+                    "id",
+                    "created_at",
+                    "updated_at",
+                ):
+                    with self.subTest(field=field_name):
+                        self.assertIn(field_name, response.data)
+                        self.assertEqual(
+                            response.data[field_name],
+                            ["This field is read-only."],
+                        )
+                event.refresh_from_db()
+                for field_name, expected in original_values.items():
+                    self.assertEqual(getattr(event, field_name), expected)
+
+    def test_update_nonexistent_event_returns_404(self):
+        url = reverse("event-detail", kwargs={"pk": 999999})
+        client = self.client_for(self.organizer)
+        for method, payload in (
+            ("put", self.event_payload()),
+            ("patch", {"title": "Updated Title"}),
+        ):
+            with self.subTest(method=method):
+                response = getattr(client, method)(
+                    url,
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 404)
