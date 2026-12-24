@@ -271,3 +271,31 @@ def event_complete(request, pk):
         target_status=Event.Status.COMPLETED,
         action="complete",
     )
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def event_delete(request, pk):
+    """Delete a DRAFT event owned by the authenticated ORGANIZER."""
+    if request.user.role != User.Role.ORGANIZER:
+        raise PermissionDenied("Only ORGANIZER users can delete events.")
+
+    with transaction.atomic():
+        event = get_object_or_404(
+            Event.objects.select_for_update(),
+            pk=pk,
+            organizer=request.user,
+        )
+        if event.status != Event.Status.DRAFT:
+            return Response(
+                {
+                    "detail": (
+                        f"Cannot delete an event in {event.status} status. "
+                        "Only DRAFT events can be deleted."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        event.delete()
+
+    return Response(status=status.HTTP_204_NO_CONTENT)

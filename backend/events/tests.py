@@ -2350,3 +2350,163 @@ class EventStatusLifecycleAPITests(TestCase):
                 )
                 event.refresh_from_db()
                 self.assertEqual(event.status, Event.Status.DRAFT)
+
+
+class EventDeleteAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="delete-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="delete-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="delete-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+    def create_event(self, status_value, organizer=None, **overrides):
+        data = {
+            "organizer": organizer or self.organizer,
+            "title": "Delete Test Event",
+            "location": "Main Hall",
+            "start_date": self.start,
+            "end_date": self.end,
+            "status": status_value,
+        }
+        data.update(overrides)
+        event = Event(**data)
+        event.full_clean()
+        event.save()
+        return event
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def delete_url(self, event_or_pk):
+        pk = event_or_pk.pk if hasattr(event_or_pk, "pk") else event_or_pk
+        return reverse("event-delete", kwargs={"pk": pk})
+
+    def test_owner_can_delete_draft_event(self):
+        event = self.create_event(Event.Status.DRAFT)
+        response = self.client_for(self.organizer).delete(
+            self.delete_url(event)
+        )
+        self.assertEqual(response.status_code, 204)
+        self.assertIsNone(response.data)
+        self.assertEqual(response.content, b"")
+        self.assertFalse(Event.objects.filter(pk=event.pk).exists())
+
+    def test_deleted_event_cannot_be_retrieved(self):
+        event = self.create_event(Event.Status.DRAFT)
+        client = self.client_for(self.organizer)
+        delete_response = client.delete(self.delete_url(event))
+        self.assertEqual(delete_response.status_code, 204)
+
+        detail_url = reverse("event-detail", kwargs={"pk": event.pk})
+        detail_response = client.get(detail_url)
+        self.assertEqual(detail_response.status_code, 404)
+
+    def test_deleted_event_no_longer_appears_in_owner_list(self):
+        event = self.create_event(Event.Status.DRAFT)
+        client = self.client_for(self.organizer)
+        list_url = reverse("event-list")
+        before = client.get(list_url)
+        self.assertEqual(before.status_code, 200)
+        self.assertIn(
+            event.id,
+            [item["id"] for item in before.data["results"]],
+        )
+
+        delete_response = client.delete(self.delete_url(event))
+        self.assertEqual(delete_response.status_code, 204)
+
+        after = client.get(list_url)
+        self.assertEqual(after.status_code, 200)
+        self.assertNotIn(
+            event.id,
+            [item["id"] for item in after.data["results"]],
+        )
+
+    def test_student_cannot_delete_event(self):
+        event = self.create_event(Event.Status.DRAFT)
+        response = self.client_for(self.student).delete(
+            self.delete_url(event)
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.DRAFT)
+
+    def test_anonymous_user_cannot_delete_event(self):
+        event = self.create_event(Event.Status.DRAFT)
+        response = self.client_for().delete(self.delete_url(event))
+        self.assertEqual(response.status_code, 401)
+        self.assertTrue(Event.objects.filter(pk=event.pk).exists())
+
+    def test_another_organizer_cannot_delete_event(self):
+        client = self.client_for(self.other_organizer)
+        for status_value in (
+            Event.Status.DRAFT,
+            Event.Status.PUBLISHED,
+            Event.Status.CANCELLED,
+            Event.Status.COMPLETED,
+        ):
+            event = self.create_event(status_value)
+            with self.subTest(status=status_value):
+                response = client.delete(self.delete_url(event))
+                self.assertEqual(response.status_code, 404)
+                event.refresh_from_db()
+                self.assertEqual(event.status, status_value)
+
+    def test_owner_cannot_delete_published_event(self):
+        self.assert_owner_cannot_delete_status(Event.Status.PUBLISHED)
+
+    def test_owner_cannot_delete_cancelled_event(self):
+        self.assert_owner_cannot_delete_status(Event.Status.CANCELLED)
+
+    def test_owner_cannot_delete_completed_event(self):
+        self.assert_owner_cannot_delete_status(Event.Status.COMPLETED)
+
+    def assert_owner_cannot_delete_status(self, status_value):
+        event = self.create_event(status_value)
+        response = self.client_for(self.organizer).delete(
+            self.delete_url(event)
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["detail"],
+            (
+                f"Cannot delete an event in {status_value} status. "
+                "Only DRAFT events can be deleted."
+            ),
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.status, status_value)
+
+    def test_nonexistent_event_returns_404(self):
+        response = self.client_for(self.organizer).delete(
+            self.delete_url(999999)
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_delete_endpoint_rejects_non_delete_methods(self):
+        event = self.create_event(Event.Status.DRAFT)
+        client = self.client_for(self.organizer)
+        url = self.delete_url(event)
+        for method in ("get", "post", "put", "patch"):
+            with self.subTest(method=method):
+                response = getattr(client, method)(url)
+                self.assertEqual(response.status_code, 405)
+                self.assertTrue(Event.objects.filter(pk=event.pk).exists())
