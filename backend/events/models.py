@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.core.validators import MinValueValidator
 from django.db import models
 
 
@@ -89,3 +90,49 @@ class Event(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class TicketCategory(models.Model):
+    """A free ticket category and total quota for an Event."""
+
+    class CategoryType(models.TextChoices):
+        STANDARD = "STANDARD", "Standard"
+        STUDENT = "STUDENT", "Student"
+        STAFF = "STAFF", "Staff"
+
+    event = models.ForeignKey(
+        Event,
+        on_delete=models.CASCADE,
+        related_name="ticket_categories",
+    )
+    category_type = models.CharField(
+        max_length=20,
+        choices=CategoryType.choices,
+    )
+    total_quota = models.PositiveIntegerField(
+        validators=[MinValueValidator(1)],
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["event", "category_type"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["event", "category_type"],
+                name="uniq_ticketcat_event_type",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_quota__gte=1),
+                name="ticketcat_quota_positive",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    category_type__in=["STANDARD", "STUDENT", "STAFF"],
+                ),
+                name="ticketcat_category_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.event} - {self.category_type}"

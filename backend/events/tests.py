@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser
-from django.core.exceptions import ValidationError
-from django.db import models
+from django.core.exceptions import FieldDoesNotExist, ValidationError
+from django.db import IntegrityError, models, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase
 from django.urls import reverse
@@ -14,8 +14,8 @@ from rest_framework.test import APIClient
 
 from users.models import User
 
-from .admin import EventAdmin
-from .models import Event
+from .admin import EventAdmin, TicketCategoryAdmin, TicketCategoryInline
+from .models import Event, TicketCategory
 from .serializers import (
     EventCreateSerializer,
     EventSerializer,
@@ -2510,3 +2510,328 @@ class EventDeleteAPITests(TestCase):
                 response = getattr(client, method)(url)
                 self.assertEqual(response.status_code, 405)
                 self.assertTrue(Event.objects.filter(pk=event.pk).exists())
+
+
+class TicketCategoryModelTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="ticket-category-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+    def create_event(self, title="Ticket Category Event"):
+        event = Event(
+            organizer=self.organizer,
+            title=title,
+            location="Main Hall",
+            start_date=self.start,
+            end_date=self.end,
+        )
+        event.full_clean()
+        event.save()
+        return event
+
+    def create_category(
+        self,
+        event,
+        category_type=TicketCategory.CategoryType.STANDARD,
+        total_quota=10,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def assert_category_created(self, category_type):
+        event = self.create_event(title=f"{category_type} Event")
+        category = self.create_category(event, category_type, total_quota=25)
+        category.refresh_from_db()
+
+        self.assertIsNotNone(category.pk)
+        self.assertEqual(category.event, event)
+        self.assertEqual(category.category_type, category_type)
+        self.assertEqual(category.total_quota, 25)
+        self.assertIsNotNone(category.created_at)
+        self.assertIsNotNone(category.updated_at)
+
+    def test_create_standard_category(self):
+        self.assert_category_created(
+            TicketCategory.CategoryType.STANDARD
+        )
+
+    def test_create_student_category(self):
+        self.assert_category_created(
+            TicketCategory.CategoryType.STUDENT
+        )
+
+    def test_create_staff_category(self):
+        self.assert_category_created(TicketCategory.CategoryType.STAFF)
+
+    def test_supported_category_types_are_defined(self):
+        self.assertEqual(
+            list(TicketCategory.CategoryType.values),
+            ["STANDARD", "STUDENT", "STAFF"],
+        )
+        self.assertNotEqual(
+            set(TicketCategory.CategoryType.values),
+            set(User.Role.values),
+        )
+
+    def test_expected_fields_and_field_types(self):
+        id_field = TicketCategory._meta.get_field("id")
+        self.assertIsInstance(id_field, models.BigAutoField)
+        self.assertTrue(id_field.primary_key)
+
+        event_field = TicketCategory._meta.get_field("event")
+        self.assertIsInstance(event_field, models.ForeignKey)
+        self.assertIs(event_field.related_model, Event)
+        self.assertIs(event_field.remote_field.on_delete, models.CASCADE)
+        self.assertEqual(event_field.remote_field.related_name, "ticket_categories")
+
+        category_type_field = TicketCategory._meta.get_field("category_type")
+        self.assertIsInstance(category_type_field, models.CharField)
+        self.assertEqual(category_type_field.max_length, 20)
+        self.assertEqual(
+            list(category_type_field.choices),
+            list(TicketCategory.CategoryType.choices),
+        )
+
+        quota_field = TicketCategory._meta.get_field("total_quota")
+        self.assertIsInstance(quota_field, models.PositiveIntegerField)
+
+        created_at_field = TicketCategory._meta.get_field("created_at")
+        self.assertIsInstance(created_at_field, models.DateTimeField)
+        self.assertTrue(created_at_field.auto_now_add)
+
+        updated_at_field = TicketCategory._meta.get_field("updated_at")
+        self.assertIsInstance(updated_at_field, models.DateTimeField)
+        self.assertTrue(updated_at_field.auto_now)
+
+        with self.assertRaises(FieldDoesNotExist):
+            TicketCategory._meta.get_field("remaining_quantity")
+
+    def test_category_associated_with_event_and_related_name(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        self.assertEqual(category.event, event)
+        self.assertEqual(list(event.ticket_categories.all()), [category])
+        self.assertEqual(event.ticket_categories.get(pk=category.pk), category)
+
+    def test_invalid_category_type_rejected_by_validation(self):
+        event = self.create_event()
+        category = TicketCategory(
+            event=event,
+            category_type="INVALID",
+            total_quota=10,
+        )
+        with self.assertRaises(ValidationError) as context:
+            category.full_clean()
+        self.assertIn("category_type", context.exception.message_dict)
+
+    def test_invalid_category_type_rejected_by_database_constraint(self):
+        event = self.create_event()
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TicketCategory.objects.create(
+                    event=event,
+                    category_type="INVALID",
+                    total_quota=10,
+                )
+
+    def test_zero_or_negative_quota_rejected_by_validation(self):
+        event = self.create_event()
+        for quota in (0, -1):
+            with self.subTest(quota=quota):
+                category = TicketCategory(
+                    event=event,
+                    category_type=TicketCategory.CategoryType.STANDARD,
+                    total_quota=quota,
+                )
+                with self.assertRaises(ValidationError) as context:
+                    category.full_clean()
+                self.assertIn("total_quota", context.exception.message_dict)
+
+    def test_zero_or_negative_quota_rejected_by_database_constraint(self):
+        event = self.create_event()
+        for quota in (0, -1):
+            with self.subTest(quota=quota):
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        TicketCategory.objects.create(
+                            event=event,
+                            category_type=(
+                                TicketCategory.CategoryType.STANDARD
+                            ),
+                            total_quota=quota,
+                        )
+
+    def test_duplicate_category_type_for_same_event_rejected_by_validation(self):
+        event = self.create_event()
+        self.create_category(
+            event,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        duplicate = TicketCategory(
+            event=event,
+            category_type=TicketCategory.CategoryType.STANDARD,
+            total_quota=20,
+        )
+        with self.assertRaises(ValidationError):
+            duplicate.full_clean()
+
+    def test_duplicate_category_type_rejected_by_database_constraint(self):
+        event = self.create_event()
+        self.create_category(
+            event,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TicketCategory.objects.create(
+                    event=event,
+                    category_type=TicketCategory.CategoryType.STANDARD,
+                    total_quota=20,
+                )
+
+    def test_different_category_types_allowed_for_same_event(self):
+        event = self.create_event()
+        for category_type in TicketCategory.CategoryType.values:
+            with self.subTest(category_type=category_type):
+                self.create_category(event, category_type, total_quota=10)
+
+        stored_types = set(
+            event.ticket_categories.values_list(
+                "category_type",
+                flat=True,
+            )
+        )
+        self.assertEqual(
+            stored_types,
+            set(TicketCategory.CategoryType.values),
+        )
+
+    def test_same_category_type_allowed_for_different_events(self):
+        first_event = self.create_event(title="First Event")
+        second_event = self.create_event(title="Second Event")
+        first = self.create_category(first_event)
+        second = self.create_category(second_event)
+
+        self.assertNotEqual(first.event_id, second.event_id)
+        self.assertEqual(first.category_type, second.category_type)
+        self.assertEqual(
+            TicketCategory.objects.filter(
+                category_type=TicketCategory.CategoryType.STANDARD
+            ).count(),
+            2,
+        )
+
+    def test_database_constraints_are_defined(self):
+        constraints = TicketCategory._meta.constraints
+        unique_constraints = [
+            constraint
+            for constraint in constraints
+            if isinstance(constraint, models.UniqueConstraint)
+        ]
+        check_constraints = [
+            constraint
+            for constraint in constraints
+            if isinstance(constraint, models.CheckConstraint)
+        ]
+        self.assertEqual(len(unique_constraints), 1)
+        self.assertEqual(unique_constraints[0].fields, ("event", "category_type"))
+        self.assertEqual(
+            unique_constraints[0].name,
+            "uniq_ticketcat_event_type",
+        )
+        self.assertEqual(
+            {constraint.name for constraint in check_constraints},
+            {
+                "ticketcat_quota_positive",
+                "ticketcat_category_valid",
+            },
+        )
+
+    def test_deleting_event_cascades_to_its_ticket_categories(self):
+        event = self.create_event(title="Event To Delete")
+        other_event = self.create_event(title="Other Event")
+        category = self.create_category(event)
+        other_category = self.create_category(other_event)
+
+        event.delete()
+
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=other_category.pk).exists()
+        )
+        self.assertTrue(
+            Event.objects.filter(pk=other_event.pk).exists()
+        )
+
+    def test_deleting_category_does_not_delete_event(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        category.delete()
+        self.assertTrue(Event.objects.filter(pk=event.pk).exists())
+
+    def test_missing_required_fields_are_rejected(self):
+        category = TicketCategory()
+        with self.assertRaises(ValidationError) as context:
+            category.full_clean()
+        message_dict = context.exception.message_dict
+        for field_name in ("event", "category_type", "total_quota"):
+            with self.subTest(field=field_name):
+                self.assertIn(field_name, message_dict)
+
+    def test_string_representation(self):
+        event = self.create_event(title="Graduation Ceremony")
+        category = self.create_category(
+            event,
+            TicketCategory.CategoryType.STAFF,
+        )
+        self.assertEqual(
+            str(category),
+            "Graduation Ceremony - STAFF",
+        )
+
+
+class TicketCategoryAdminTests(TestCase):
+    def test_ticket_category_is_registered_with_expected_configuration(self):
+        model_admin = admin.site._registry[TicketCategory]
+        self.assertIsInstance(model_admin, TicketCategoryAdmin)
+        self.assertEqual(
+            model_admin.list_display,
+            (
+                "id",
+                "event",
+                "category_type",
+                "total_quota",
+                "created_at",
+                "updated_at",
+            ),
+        )
+        self.assertEqual(model_admin.list_filter, ("category_type",))
+        self.assertEqual(
+            model_admin.search_fields,
+            ("event__title", "event__organizer__email"),
+        )
+        self.assertEqual(model_admin.list_select_related, ("event",))
+
+    def test_event_admin_exposes_ticket_category_inline(self):
+        model_admin = admin.site._registry[Event]
+        self.assertIsInstance(model_admin, EventAdmin)
+        self.assertIn(TicketCategoryInline, model_admin.inlines)
+        inline = model_admin.inlines[0]
+        self.assertIs(inline.model, TicketCategory)
