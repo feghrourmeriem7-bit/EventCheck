@@ -1,8 +1,17 @@
 from django.urls import path
 
-from .views import event_detail, event_list_create
+from .views import (
+    event_cancel,
+    event_complete,
+    event_detail,
+    event_list_create,
+    event_publish,
+)
 
 urlpatterns = [
     path("", event_list_create, name="event-list"),
     path("<int:pk>/", event_detail, name="event-detail"),
+    path("<int:pk>/publish/", event_publish, name="event-publish"),
+    path("<int:pk>/cancel/", event_cancel, name="event-cancel"),
+    path("<int:pk>/complete/", event_complete, name="event-complete"),
 ]

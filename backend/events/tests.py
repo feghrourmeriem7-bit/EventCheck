@@ -2070,3 +2070,283 @@ class EventListPaginationTests(TestCase):
             self.result_ids(organizer_draft_response),
             [self.draft_other.id],
         )
+
+
+class EventStatusLifecycleAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="lifecycle-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="lifecycle-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="lifecycle-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+        cls.list_url = reverse("event-list")
+
+    def create_event(self, status_value, organizer=None, **overrides):
+        data = {
+            "organizer": organizer or self.organizer,
+            "title": "Lifecycle Event",
+            "location": "Main Hall",
+            "start_date": self.start,
+            "end_date": self.end,
+            "status": status_value,
+        }
+        data.update(overrides)
+        event = Event(**data)
+        event.full_clean()
+        event.save()
+        return event
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def lifecycle_url(self, event_or_pk, action):
+        pk = event_or_pk.pk if hasattr(event_or_pk, "pk") else event_or_pk
+        return reverse(f"event-{action}", kwargs={"pk": pk})
+
+    def event_payload(self, **overrides):
+        data = {
+            "title": "Updated Title",
+            "location": "New Hall",
+            "start_date": self.start.isoformat(),
+            "end_date": self.end.isoformat(),
+        }
+        data.update(overrides)
+        return data
+
+    def test_owner_can_publish_draft_event(self):
+        event = self.create_event(Event.Status.DRAFT)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "publish")
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["id"], event.id)
+        self.assertEqual(response.data["status"], Event.Status.PUBLISHED)
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.PUBLISHED)
+
+    def test_owner_can_cancel_draft_event(self):
+        event = self.create_event(Event.Status.DRAFT)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Event.Status.CANCELLED)
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.CANCELLED)
+
+    def test_owner_can_cancel_published_event(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Event.Status.CANCELLED)
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.CANCELLED)
+
+    def test_owner_can_complete_published_event(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "complete")
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Event.Status.COMPLETED)
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.COMPLETED)
+
+    def test_student_cannot_perform_lifecycle_actions(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        client = self.client_for(self.student)
+        for action in ("publish", "cancel", "complete"):
+            with self.subTest(action=action):
+                response = client.post(self.lifecycle_url(event, action))
+                self.assertEqual(response.status_code, 403)
+                self.assertIn("detail", response.data)
+                event.refresh_from_db()
+                self.assertEqual(event.status, Event.Status.PUBLISHED)
+
+    def test_another_organizer_cannot_perform_lifecycle_actions(self):
+        client = self.client_for(self.other_organizer)
+        for status_value in (
+            Event.Status.DRAFT,
+            Event.Status.PUBLISHED,
+            Event.Status.CANCELLED,
+            Event.Status.COMPLETED,
+        ):
+            event = self.create_event(status_value)
+            for action in ("publish", "cancel", "complete"):
+                with self.subTest(
+                    status=status_value,
+                    action=action,
+                ):
+                    response = client.post(self.lifecycle_url(event, action))
+                    self.assertEqual(response.status_code, 404)
+                    event.refresh_from_db()
+                    self.assertEqual(event.status, status_value)
+
+    def test_anonymous_user_cannot_perform_lifecycle_actions(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        client = self.client_for()
+        for action in ("publish", "cancel", "complete"):
+            with self.subTest(action=action):
+                response = client.post(self.lifecycle_url(event, action))
+                self.assertEqual(response.status_code, 401)
+                event.refresh_from_db()
+                self.assertEqual(event.status, Event.Status.PUBLISHED)
+
+    def test_nonexistent_event_returns_404(self):
+        client = self.client_for(self.organizer)
+        for action in ("publish", "cancel", "complete"):
+            with self.subTest(action=action):
+                response = client.post(self.lifecycle_url(999999, action))
+                self.assertEqual(response.status_code, 404)
+
+    def test_already_published_event_cannot_be_published_again(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "publish")
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["detail"],
+            "Event is already PUBLISHED.",
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.PUBLISHED)
+
+    def test_publish_rejects_cancelled_and_completed_events(self):
+        client = self.client_for(self.organizer)
+        for status_value in (
+            Event.Status.CANCELLED,
+            Event.Status.COMPLETED,
+        ):
+            event = self.create_event(status_value)
+            with self.subTest(status=status_value):
+                response = client.post(self.lifecycle_url(event, "publish"))
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.data["detail"],
+                    f"Cannot publish an event in {status_value} status.",
+                )
+                event.refresh_from_db()
+                self.assertEqual(event.status, status_value)
+
+    def test_already_cancelled_event_cannot_be_cancelled_again(self):
+        event = self.create_event(Event.Status.CANCELLED)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["detail"],
+            "Event is already CANCELLED.",
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.CANCELLED)
+
+    def test_cancel_rejects_completed_event(self):
+        event = self.create_event(Event.Status.COMPLETED)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["detail"],
+            "Cannot cancel an event in COMPLETED status.",
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.COMPLETED)
+
+    def test_already_completed_event_cannot_be_completed_again(self):
+        event = self.create_event(Event.Status.COMPLETED)
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "complete")
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["detail"],
+            "Event is already COMPLETED.",
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.COMPLETED)
+
+    def test_complete_rejects_draft_and_cancelled_events(self):
+        client = self.client_for(self.organizer)
+        for status_value in (
+            Event.Status.DRAFT,
+            Event.Status.CANCELLED,
+        ):
+            event = self.create_event(status_value)
+            with self.subTest(status=status_value):
+                response = client.post(self.lifecycle_url(event, "complete"))
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.data["detail"],
+                    f"Cannot complete an event in {status_value} status.",
+                )
+                event.refresh_from_db()
+                self.assertEqual(event.status, status_value)
+
+    def test_terminal_statuses_reject_all_transitions(self):
+        client = self.client_for(self.organizer)
+        for status_value in (
+            Event.Status.CANCELLED,
+            Event.Status.COMPLETED,
+        ):
+            event = self.create_event(status_value)
+            for action in ("publish", "cancel", "complete"):
+                with self.subTest(
+                    status=status_value,
+                    action=action,
+                ):
+                    response = client.post(self.lifecycle_url(event, action))
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("detail", response.data)
+                    event.refresh_from_db()
+                    self.assertEqual(event.status, status_value)
+
+    def test_put_and_patch_still_reject_status_changes(self):
+        event = self.create_event(Event.Status.DRAFT)
+        client = self.client_for(self.organizer)
+        requests = [
+            (
+                "patch",
+                {"status": Event.Status.PUBLISHED},
+            ),
+            (
+                "put",
+                self.event_payload(status=Event.Status.PUBLISHED),
+            ),
+        ]
+        detail_url = reverse("event-detail", kwargs={"pk": event.pk})
+        for method, payload in requests:
+            with self.subTest(method=method):
+                response = getattr(client, method)(
+                    detail_url,
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("status", response.data)
+                self.assertEqual(
+                    response.data["status"],
+                    ["This field is read-only."],
+                )
+                event.refresh_from_db()
+                self.assertEqual(event.status, Event.Status.DRAFT)

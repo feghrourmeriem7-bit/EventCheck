@@ -1,6 +1,7 @@
 import re
 from datetime import datetime
 
+from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -140,6 +141,46 @@ def _get_editable_event(user, pk):
     return event
 
 
+def _transition_event_status(
+    request,
+    pk,
+    *,
+    allowed_statuses,
+    target_status,
+    action,
+):
+    if request.user.role != User.Role.ORGANIZER:
+        raise PermissionDenied(
+            "Only ORGANIZER users can change an event's status."
+        )
+
+    with transaction.atomic():
+        event = get_object_or_404(
+            Event.objects.select_for_update(),
+            pk=pk,
+            organizer=request.user,
+        )
+        current_status = event.status
+        if current_status not in allowed_statuses:
+            if current_status == target_status:
+                detail = f"Event is already {target_status}."
+            else:
+                detail = (
+                    f"Cannot {action} an event in {current_status} status."
+                )
+            return Response(
+                {"detail": detail},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        event.status = target_status
+        event.save(update_fields=["status", "updated_at"])
+        return Response(
+            EventSerializer(event).data,
+            status=status.HTTP_200_OK,
+        )
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def event_list_create(request):
@@ -190,4 +231,43 @@ def event_detail(request, pk):
     return Response(
         EventSerializer(updated).data,
         status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def event_publish(request, pk):
+    """Publish a DRAFT event owned by the authenticated ORGANIZER."""
+    return _transition_event_status(
+        request,
+        pk,
+        allowed_statuses=(Event.Status.DRAFT,),
+        target_status=Event.Status.PUBLISHED,
+        action="publish",
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def event_cancel(request, pk):
+    """Cancel a DRAFT or PUBLISHED event owned by the authenticated ORGANIZER."""
+    return _transition_event_status(
+        request,
+        pk,
+        allowed_statuses=(Event.Status.DRAFT, Event.Status.PUBLISHED),
+        target_status=Event.Status.CANCELLED,
+        action="cancel",
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def event_complete(request, pk):
+    """Complete a PUBLISHED event owned by the authenticated ORGANIZER."""
+    return _transition_event_status(
+        request,
+        pk,
+        allowed_statuses=(Event.Status.PUBLISHED,),
+        target_status=Event.Status.COMPLETED,
+        action="complete",
     )
