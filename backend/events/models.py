@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.core.validators import MinValueValidator
@@ -280,3 +282,75 @@ class Reservation(models.Model):
 
     def __str__(self):
         return f"{self.student} - {self.event} ({self.status})"
+
+
+class Ticket(models.Model):
+    """A single free ticket issued for a confirmed reservation."""
+
+    class Status(models.TextChoices):
+        VALID = "VALID", "Valid"
+        USED = "USED", "Used"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    reservation = models.OneToOneField(
+        Reservation,
+        on_delete=models.CASCADE,
+        related_name="ticket",
+    )
+    public_id = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        editable=False,
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.VALID,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    used_at = models.DateTimeField(null=True, blank=True, default=None)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=["VALID", "USED", "CANCELLED"],
+                ),
+                name="ticket_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(status="USED", used_at__isnull=False)
+                    | models.Q(
+                        status__in=["VALID", "CANCELLED"],
+                        used_at__isnull=True,
+                    )
+                ),
+                name="ticket_used_at_consistent",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+
+        if self.status == self.Status.USED:
+            if self.used_at is None:
+                errors["used_at"] = "Used tickets must have a used timestamp."
+        elif self.status == self.Status.VALID:
+            if self.used_at is not None:
+                errors["used_at"] = (
+                    "Valid tickets must not have a used timestamp."
+                )
+        elif self.status == self.Status.CANCELLED:
+            if self.used_at is not None:
+                errors["used_at"] = (
+                    "Cancelled tickets must not have a used timestamp."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.public_id} ({self.status})"

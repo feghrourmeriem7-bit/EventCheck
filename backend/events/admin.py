@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Event, Reservation, TicketCategory
+from .models import Event, Reservation, Ticket, TicketCategory
 
 
 class TicketCategoryInline(admin.TabularInline):
@@ -62,3 +62,24 @@ class ReservationAdmin(admin.ModelAdmin):
     list_select_related = ("student", "event", "category")
     date_hierarchy = "created_at"
     readonly_fields = ("id", "created_at", "updated_at")
+
+
+@admin.register(Ticket)
+class TicketAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "public_id",
+        "reservation",
+        "status",
+        "created_at",
+        "used_at",
+    )
+    list_filter = ("status", "created_at")
+    search_fields = (
+        "public_id",
+        "reservation__student__email",
+        "reservation__event__title",
+    )
+    list_select_related = ("reservation",)
+    date_hierarchy = "created_at"
+    readonly_fields = ("id", "public_id", "created_at", "updated_at")
