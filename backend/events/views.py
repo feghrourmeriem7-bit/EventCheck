@@ -13,14 +13,25 @@ from rest_framework.response import Response
 
 from users.models import User
 
-from .models import Event, TicketCategory
+from .models import Event, Reservation, TicketCategory
 from .serializers import (
     EventCreateSerializer,
     EventSerializer,
     EventUpdateSerializer,
+    ReservationCreateSerializer,
+    ReservationSerializer,
     TicketCategoryCreateSerializer,
     TicketCategorySerializer,
     TicketCategoryUpdateSerializer,
+)
+from .services import (
+    ReservationConflictError,
+    ReservationNotFoundError,
+    ReservationPermissionError,
+    ReservationServiceError,
+    ReservationValidationError,
+    cancel_reservation,
+    create_reservation,
 )
 
 
@@ -392,3 +403,94 @@ def ticket_category_detail(request, event_id, category_id):
             TicketCategorySerializer(updated).data,
             status=status.HTTP_200_OK,
         )
+
+
+def _require_student(user):
+    if user.role != User.Role.STUDENT:
+        raise PermissionDenied("Only STUDENT users can manage reservations.")
+
+
+def _reservation_error_response(exc):
+    if isinstance(exc, ReservationPermissionError):
+        raise PermissionDenied(str(exc)) from exc
+    if isinstance(exc, ReservationNotFoundError):
+        raise NotFound(str(exc)) from exc
+    if isinstance(exc, ReservationValidationError):
+        return Response(
+            {"detail": str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if isinstance(exc, ReservationConflictError):
+        return Response(
+            {"detail": str(exc)},
+            status=status.HTTP_409_CONFLICT,
+        )
+    raise exc
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def reservation_create(request, event_id):
+    """Create a reservation for the authenticated student."""
+    _require_student(request.user)
+    serializer = ReservationCreateSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        reservation = create_reservation(
+            request.user,
+            event_id,
+            serializer.validated_data["category_id"],
+        )
+    except ReservationServiceError as exc:
+        return _reservation_error_response(exc)
+    return Response(
+        ReservationSerializer(reservation).data,
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def reservation_list(request):
+    """List the authenticated student's reservations newest first."""
+    _require_student(request.user)
+    reservations = (
+        Reservation.objects.filter(student=request.user)
+        .select_related("event", "category")
+        .order_by("-created_at", "-id")
+    )
+    return Response(
+        ReservationSerializer(reservations, many=True).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def reservation_detail(request, reservation_id):
+    """Retrieve one of the authenticated student's reservations."""
+    _require_student(request.user)
+    reservation = get_object_or_404(
+        Reservation.objects.select_related("event", "category"),
+        pk=reservation_id,
+        student=request.user,
+    )
+    return Response(
+        ReservationSerializer(reservation).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def reservation_cancel(request, reservation_id):
+    """Cancel one of the authenticated student's reservations."""
+    _require_student(request.user)
+    try:
+        reservation = cancel_reservation(request.user, reservation_id)
+    except ReservationServiceError as exc:
+        return _reservation_error_response(exc)
+    return Response(
+        ReservationSerializer(reservation).data,
+        status=status.HTTP_200_OK,
+    )

@@ -8,7 +8,7 @@ from django.core.exceptions import (
 from django.db import IntegrityError, transaction
 from rest_framework import serializers
 
-from .models import Event, TicketCategory
+from .models import Event, Reservation, TicketCategory
 
 
 _EDITABLE_EVENT_FIELDS = (
@@ -49,6 +49,19 @@ _PROTECTED_TICKET_CATEGORY_FIELDS = (
 
 _DUPLICATE_CATEGORY_MESSAGE = (
     "A ticket category of this type already exists for this event."
+)
+
+_PROTECTED_RESERVATION_CREATE_FIELDS = (
+    "id",
+    "student",
+    "student_id",
+    "event",
+    "event_id",
+    "category",
+    "status",
+    "created_at",
+    "updated_at",
+    "cancelled_at",
 )
 
 
@@ -321,3 +334,77 @@ class TicketCategoryUpdateSerializer(serializers.ModelSerializer):
             setattr(instance, field, value)
         _save_ticket_category(instance)
         return instance
+
+
+class ReservationEventSerializer(serializers.ModelSerializer):
+    """Compact read-only representation of a reservation's event."""
+
+    class Meta:
+        model = Event
+        fields = (
+            "id",
+            "title",
+            "location",
+            "start_date",
+            "end_date",
+            "status",
+        )
+        read_only_fields = fields
+
+
+class ReservationCategorySerializer(serializers.ModelSerializer):
+    """Compact read-only representation of a reservation's category."""
+
+    class Meta:
+        model = TicketCategory
+        fields = (
+            "id",
+            "category_type",
+            "total_quota",
+        )
+        read_only_fields = fields
+
+
+class ReservationSerializer(serializers.ModelSerializer):
+    """Read-only serializer for safely representing a reservation."""
+
+    event = ReservationEventSerializer(read_only=True)
+    category = ReservationCategorySerializer(read_only=True)
+
+    class Meta:
+        model = Reservation
+        fields = (
+            "id",
+            "event",
+            "category",
+            "status",
+            "created_at",
+            "updated_at",
+            "cancelled_at",
+        )
+        read_only_fields = fields
+
+
+class ReservationCreateSerializer(serializers.Serializer):
+    """Validate a reservation creation request accepting only category_id."""
+
+    category_id = serializers.IntegerField(min_value=1, write_only=True)
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            errors = {}
+            for field in data:
+                if field == "category_id":
+                    continue
+                if field in _PROTECTED_RESERVATION_CREATE_FIELDS:
+                    errors[field] = ["This field is read-only."]
+                else:
+                    errors[field] = ["Unknown field."]
+            if errors:
+                raise serializers.ValidationError(errors)
+        return super().to_internal_value(data)
+
+    def validate_category_id(self, value):
+        if not TicketCategory.objects.filter(pk=value).exists():
+            raise serializers.ValidationError("Selected category does not exist.")
+        return value

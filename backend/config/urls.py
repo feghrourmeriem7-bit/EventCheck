@@ -18,10 +18,30 @@ from django.contrib import admin
 from django.urls import include, path
 
 from config.views import health
+from events.views import (
+    reservation_cancel,
+    reservation_detail,
+    reservation_list,
+)
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/health/', health, name='health'),
     path('api/auth/', include('users.urls')),
     path('api/events/', include('events.urls')),
+    path(
+        'api/reservations/',
+        reservation_list,
+        name='reservation-list',
+    ),
+    path(
+        'api/reservations/<int:reservation_id>/',
+        reservation_detail,
+        name='reservation-detail',
+    ),
+    path(
+        'api/reservations/<int:reservation_id>/cancel/',
+        reservation_cancel,
+        name='reservation-cancel',
+    ),
 ]

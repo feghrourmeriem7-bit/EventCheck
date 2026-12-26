@@ -7,6 +7,7 @@ from .views import (
     event_detail,
     event_list_create,
     event_publish,
+    reservation_create,
     ticket_category_detail,
     ticket_category_list_create,
 )
@@ -22,6 +23,11 @@ urlpatterns = [
         "<int:event_id>/categories/",
         ticket_category_list_create,
         name="ticket-category-list-create",
+    ),
+    path(
+        "<int:event_id>/reservations/",
+        reservation_create,
+        name="reservation-create",
     ),
     path(
         "<int:event_id>/categories/<int:category_id>/",

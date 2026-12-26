@@ -1,6 +1,7 @@
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser
@@ -25,6 +26,16 @@ from .serializers import (
     EventCreateSerializer,
     EventSerializer,
     EventUpdateSerializer,
+    ReservationCreateSerializer,
+    ReservationSerializer,
+)
+from .services import (
+    ReservationConflictError,
+    ReservationNotFoundError,
+    ReservationPermissionError,
+    ReservationValidationError,
+    cancel_reservation,
+    create_reservation,
 )
 
 
@@ -4283,3 +4294,1462 @@ class ReservationAdminTests(TestCase):
             model_admin.readonly_fields,
             ("id", "created_at", "updated_at"),
         )
+
+
+class ReservationServiceTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="service-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="service-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.other_student = User.objects.create_user(
+            email="service-other-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.inactive_student = User.objects.create_user(
+            email="service-inactive-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+            is_active=False,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+    def create_event(
+        self,
+        *,
+        title="Service Event",
+        status=Event.Status.PUBLISHED,
+        start_date=None,
+        end_date=None,
+        registration_deadline=None,
+        organizer=None,
+    ):
+        start_date = start_date or self.start
+        end_date = end_date or (start_date + timedelta(hours=3))
+        event = Event(
+            organizer=organizer or self.organizer,
+            title=title,
+            location="Main Hall",
+            start_date=start_date,
+            end_date=end_date,
+            registration_deadline=registration_deadline,
+            status=status,
+        )
+        event.full_clean()
+        event.save()
+        return event
+
+    def create_category(
+        self,
+        event,
+        category_type=TicketCategory.CategoryType.STANDARD,
+        total_quota=10,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def create_extra_student(self, email="service-extra-student@example.com"):
+        return User.objects.create_user(
+            email=email,
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+
+    def test_student_can_create_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+
+        self.assertIsNotNone(reservation.pk)
+        self.assertEqual(reservation.student_id, self.student.pk)
+        self.assertEqual(reservation.event_id, event.pk)
+        self.assertEqual(reservation.category_id, category.pk)
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+        self.assertIsNotNone(reservation.created_at)
+        self.assertIsNotNone(reservation.updated_at)
+
+        stored = Reservation.objects.get(pk=reservation.pk)
+        self.assertEqual(stored.student, self.student)
+        self.assertEqual(stored.event, event)
+        self.assertEqual(stored.category, category)
+        self.assertEqual(stored.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(stored.cancelled_at)
+
+    def test_organizer_cannot_create_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with self.assertRaises(ReservationPermissionError):
+            create_reservation(self.organizer, event.pk, category.pk)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_inactive_student_cannot_create_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with self.assertRaises(ReservationPermissionError):
+            create_reservation(self.inactive_student, event.pk, category.pk)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_anonymous_user_cannot_create_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with self.assertRaises(ReservationPermissionError):
+            create_reservation(AnonymousUser(), event.pk, category.pk)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_non_published_events_are_rejected(self):
+        for status_value in (
+            Event.Status.DRAFT,
+            Event.Status.CANCELLED,
+            Event.Status.COMPLETED,
+        ):
+            with self.subTest(status=status_value):
+                event = self.create_event(
+                    title=f"{status_value} Event",
+                    status=status_value,
+                )
+                category = self.create_category(event)
+
+                with self.assertRaises(ReservationValidationError):
+                    create_reservation(
+                        self.student,
+                        event.pk,
+                        category.pk,
+                    )
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_reservation_after_registration_deadline_is_rejected(self):
+        fixed_now = timezone.now()
+        event = self.create_event(
+            start_date=fixed_now + timedelta(days=2),
+            end_date=fixed_now + timedelta(days=3),
+            registration_deadline=fixed_now,
+        )
+        category = self.create_category(event)
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now + timedelta(seconds=1),
+        ):
+            with self.assertRaises(ReservationValidationError):
+                create_reservation(self.student, event.pk, category.pk)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_reservation_exactly_at_registration_deadline_is_allowed(self):
+        fixed_now = timezone.now()
+        event = self.create_event(
+            start_date=fixed_now + timedelta(days=2),
+            end_date=fixed_now + timedelta(days=3),
+            registration_deadline=fixed_now,
+        )
+        category = self.create_category(event)
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now,
+        ):
+            reservation = create_reservation(
+                self.student,
+                event.pk,
+                category.pk,
+            )
+
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+
+    def test_reservation_after_event_start_without_deadline_is_rejected(self):
+        fixed_now = timezone.now()
+        event = self.create_event(
+            start_date=fixed_now,
+            end_date=fixed_now + timedelta(hours=2),
+            registration_deadline=None,
+        )
+        category = self.create_category(event)
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now + timedelta(seconds=1),
+        ):
+            with self.assertRaises(ReservationValidationError):
+                create_reservation(self.student, event.pk, category.pk)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_reservation_exactly_at_event_start_without_deadline_is_allowed(self):
+        fixed_now = timezone.now()
+        event = self.create_event(
+            start_date=fixed_now,
+            end_date=fixed_now + timedelta(hours=2),
+            registration_deadline=None,
+        )
+        category = self.create_category(event)
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now,
+        ):
+            reservation = create_reservation(
+                self.student,
+                event.pk,
+                category.pk,
+            )
+
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+
+    def test_category_from_another_event_is_rejected(self):
+        event = self.create_event(title="Selected Event")
+        other_event = self.create_event(title="Other Event")
+        other_category = self.create_category(other_event)
+
+        with self.assertRaises(ReservationValidationError):
+            create_reservation(
+                self.student,
+                event.pk,
+                other_category.pk,
+            )
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_nonexistent_event_and_category_raise_not_found(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with self.assertRaises(ReservationNotFoundError):
+            create_reservation(self.student, 999999, category.pk)
+        with self.assertRaises(ReservationNotFoundError):
+            create_reservation(self.student, event.pk, 999999)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_category_with_full_quota_rejects_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event, total_quota=1)
+        create_reservation(self.student, event.pk, category.pk)
+
+        with self.assertRaises(ReservationConflictError):
+            create_reservation(self.other_student, event.pk, category.pk)
+
+        self.assertEqual(
+            Reservation.objects.filter(
+                category=category,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_quota_boundary_never_exceeds_total_quota(self):
+        event = self.create_event()
+        category = self.create_category(event, total_quota=2)
+        third_student = self.create_extra_student()
+
+        create_reservation(self.student, event.pk, category.pk)
+        create_reservation(self.other_student, event.pk, category.pk)
+
+        with self.assertRaises(ReservationConflictError):
+            create_reservation(third_student, event.pk, category.pk)
+
+        self.assertEqual(
+            Reservation.objects.filter(
+                category=category,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            2,
+        )
+        self.assertEqual(
+            Reservation.objects.filter(category=category).count(),
+            2,
+        )
+
+    def test_duplicate_active_reservation_across_categories_is_rejected(self):
+        event = self.create_event()
+        standard = self.create_category(
+            event,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=5,
+        )
+        student_category = self.create_category(
+            event,
+            TicketCategory.CategoryType.STUDENT,
+            total_quota=5,
+        )
+        create_reservation(self.student, event.pk, standard.pk)
+
+        with self.assertRaises(ReservationConflictError):
+            create_reservation(
+                self.student,
+                event.pk,
+                student_category.pk,
+            )
+
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_student_can_reserve_again_after_cancellation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        first = create_reservation(self.student, event.pk, category.pk)
+        cancel_reservation(self.student, first.pk)
+
+        second = create_reservation(self.student, event.pk, category.pk)
+
+        first.refresh_from_db()
+        self.assertNotEqual(first.pk, second.pk)
+        self.assertEqual(first.status, Reservation.Status.CANCELLED)
+        self.assertEqual(second.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+            ).count(),
+            2,
+        )
+
+    def test_expected_unique_conflict_integrity_error_becomes_conflict(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        messages = [
+            (
+                "duplicate key value violates unique constraint "
+                '"uniq_active_reservation_student_event"'
+            ),
+            (
+                "UNIQUE constraint failed: "
+                "events_reservation.student_id, "
+                "events_reservation.event_id"
+            ),
+        ]
+
+        for message in messages:
+            with self.subTest(message=message):
+                with patch.object(
+                    Reservation,
+                    "save",
+                    side_effect=IntegrityError(message),
+                ):
+                    with self.assertRaises(ReservationConflictError):
+                        create_reservation(
+                            self.student,
+                            event.pk,
+                            category.pk,
+                        )
+                self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_unexpected_integrity_error_is_not_swallowed(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with patch.object(
+            Reservation,
+            "save",
+            side_effect=IntegrityError("unexpected database failure"),
+        ):
+            with self.assertRaises(IntegrityError):
+                create_reservation(self.student, event.pk, category.pk)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_confirmed_reservations_consume_and_cancelled_release_quota(self):
+        event = self.create_event()
+        category = self.create_category(event, total_quota=1)
+        first = create_reservation(self.student, event.pk, category.pk)
+
+        with self.assertRaises(ReservationConflictError):
+            create_reservation(self.other_student, event.pk, category.pk)
+
+        cancel_reservation(self.student, first.pk)
+        second = create_reservation(
+            self.other_student,
+            event.pk,
+            category.pk,
+        )
+
+        self.assertEqual(second.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(
+            Reservation.objects.filter(
+                category=category,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            Reservation.objects.filter(
+                category=category,
+                status=Reservation.Status.CANCELLED,
+            ).count(),
+            1,
+        )
+
+    def test_owner_can_cancel_confirmed_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        fixed_now = timezone.now()
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now,
+        ):
+            cancelled = cancel_reservation(self.student, reservation.pk)
+
+        self.assertEqual(cancelled.pk, reservation.pk)
+        self.assertEqual(cancelled.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(cancelled.cancelled_at)
+        self.assertTrue(timezone.is_aware(cancelled.cancelled_at))
+        self.assertEqual(cancelled.cancelled_at, fixed_now)
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+
+        stored = Reservation.objects.get(pk=reservation.pk)
+        self.assertEqual(stored.status, Reservation.Status.CANCELLED)
+        self.assertEqual(stored.cancelled_at, fixed_now)
+        self.assertEqual(stored.student, self.student)
+        self.assertEqual(stored.event, event)
+        self.assertEqual(stored.category, category)
+
+    def test_other_student_cannot_cancel_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+
+        with self.assertRaises(ReservationPermissionError):
+            cancel_reservation(self.other_student, reservation.pk)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_organizer_cannot_cancel_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+
+        with self.assertRaises(ReservationPermissionError):
+            cancel_reservation(self.organizer, reservation.pk)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_inactive_student_cannot_cancel_reservation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+
+        with self.assertRaises(ReservationPermissionError):
+            cancel_reservation(self.inactive_student, reservation.pk)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+
+    def test_already_cancelled_reservation_cannot_be_cancelled_again(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        first = cancel_reservation(self.student, reservation.pk)
+        first_cancelled_at = first.cancelled_at
+        later = first_cancelled_at + timedelta(minutes=5)
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=later,
+        ):
+            with self.assertRaises(ReservationConflictError):
+                cancel_reservation(self.student, reservation.pk)
+
+        stored = Reservation.objects.get(pk=reservation.pk)
+        self.assertEqual(stored.status, Reservation.Status.CANCELLED)
+        self.assertEqual(stored.cancelled_at, first_cancelled_at)
+
+    def test_cancelling_nonexistent_reservation_raises_not_found(self):
+        with self.assertRaises(ReservationNotFoundError):
+            cancel_reservation(self.student, 999999)
+
+    def test_cancellation_unexpected_database_error_is_not_swallowed(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+
+        with patch.object(
+            Reservation,
+            "save",
+            side_effect=IntegrityError("unexpected cancellation failure"),
+        ):
+            with self.assertRaises(IntegrityError):
+                cancel_reservation(self.student, reservation.pk)
+
+        stored = Reservation.objects.get(pk=reservation.pk)
+        self.assertEqual(stored.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(stored.cancelled_at)
+
+
+class ReservationSerializerTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="serializer-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="serializer-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        start = timezone.now() + timedelta(days=10)
+        cls.event = Event(
+            organizer=cls.organizer,
+            title="Serializer Event",
+            location="Main Hall",
+            start_date=start,
+            end_date=start + timedelta(hours=3),
+            status=Event.Status.PUBLISHED,
+        )
+        cls.event.full_clean()
+        cls.event.save()
+        cls.category = TicketCategory(
+            event=cls.event,
+            category_type=TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        cls.category.full_clean()
+        cls.category.save()
+        cls.reservation = create_reservation(
+            cls.student,
+            cls.event.pk,
+            cls.category.pk,
+        )
+
+    def test_reservation_serializer_exposes_only_safe_fields(self):
+        data = ReservationSerializer(self.reservation).data
+        self.assertEqual(
+            set(data.keys()),
+            {
+                "id",
+                "event",
+                "category",
+                "status",
+                "created_at",
+                "updated_at",
+                "cancelled_at",
+            },
+        )
+        self.assertNotIn("student", data)
+        self.assertEqual(
+            set(data["event"].keys()),
+            {
+                "id",
+                "title",
+                "location",
+                "start_date",
+                "end_date",
+                "status",
+            },
+        )
+        self.assertEqual(
+            set(data["category"].keys()),
+            {"id", "category_type", "total_quota"},
+        )
+        self.assertEqual(data["event"]["id"], self.event.pk)
+        self.assertEqual(data["category"]["id"], self.category.pk)
+        for forbidden in (
+            "price",
+            "payment",
+            "checkout",
+            "payment_status",
+            "remaining_quantity",
+            "reserved_quantity",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, data)
+
+    def test_create_serializer_accepts_category_id_only(self):
+        serializer = ReservationCreateSerializer(
+            data={"category_id": self.category.pk}
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data,
+            {"category_id": self.category.pk},
+        )
+
+    def test_create_serializer_rejects_protected_and_unknown_fields(self):
+        payload = {
+            "category_id": self.category.pk,
+            "id": 99,
+            "student": self.student.pk,
+            "student_id": self.student.pk,
+            "event": self.event.pk,
+            "event_id": self.event.pk,
+            "category": self.category.pk,
+            "status": Reservation.Status.CANCELLED,
+            "created_at": timezone.now().isoformat(),
+            "updated_at": timezone.now().isoformat(),
+            "cancelled_at": timezone.now().isoformat(),
+            "unexpected": "value",
+        }
+        serializer = ReservationCreateSerializer(data=payload)
+        self.assertFalse(serializer.is_valid())
+        for field in (
+            "id",
+            "student",
+            "student_id",
+            "event",
+            "event_id",
+            "category",
+            "status",
+            "created_at",
+            "updated_at",
+            "cancelled_at",
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    serializer.errors[field],
+                    ["This field is read-only."],
+                )
+        self.assertEqual(serializer.errors["unexpected"], ["Unknown field."])
+
+    def test_create_serializer_rejects_missing_and_invalid_category_ids(self):
+        missing = ReservationCreateSerializer(data={})
+        self.assertFalse(missing.is_valid())
+        self.assertIn("category_id", missing.errors)
+
+        for invalid_value in (0, -1, "not-an-id", 999999):
+            with self.subTest(category_id=invalid_value):
+                serializer = ReservationCreateSerializer(
+                    data={"category_id": invalid_value}
+                )
+                self.assertFalse(serializer.is_valid())
+                self.assertIn("category_id", serializer.errors)
+
+
+class ReservationAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="reservation-api-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="reservation-api-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.other_student = User.objects.create_user(
+            email="reservation-api-other-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.third_student = User.objects.create_user(
+            email="reservation-api-third-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+        cls.published_event = cls.create_event(
+            "Published Reservation Event",
+            Event.Status.PUBLISHED,
+        )
+        cls.draft_event = cls.create_event(
+            "Draft Reservation Event",
+            Event.Status.DRAFT,
+        )
+        cls.cancelled_event = cls.create_event(
+            "Cancelled Reservation Event",
+            Event.Status.CANCELLED,
+        )
+        cls.completed_event = cls.create_event(
+            "Completed Reservation Event",
+            Event.Status.COMPLETED,
+        )
+        cls.published_category = cls.create_category(cls.published_event)
+        cls.draft_category = cls.create_category(cls.draft_event)
+        cls.cancelled_category = cls.create_category(cls.cancelled_event)
+        cls.completed_category = cls.create_category(cls.completed_event)
+
+    @classmethod
+    def create_event(
+        cls,
+        title,
+        status_value=Event.Status.PUBLISHED,
+        *,
+        start_date=None,
+        end_date=None,
+        registration_deadline=None,
+    ):
+        start_date = start_date or cls.start
+        end_date = end_date or (start_date + timedelta(hours=3))
+        event = Event(
+            organizer=cls.organizer,
+            title=title,
+            location="Main Hall",
+            start_date=start_date,
+            end_date=end_date,
+            registration_deadline=registration_deadline,
+            status=status_value,
+        )
+        event.full_clean()
+        event.save()
+        return event
+
+    @classmethod
+    def create_category(
+        cls,
+        event,
+        category_type=TicketCategory.CategoryType.STANDARD,
+        total_quota=10,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def create_url(self, event_or_pk):
+        pk = (
+            event_or_pk.pk
+            if hasattr(event_or_pk, "pk")
+            else event_or_pk
+        )
+        return reverse(
+            "reservation-create",
+            kwargs={"event_id": pk},
+        )
+
+    def list_url(self):
+        return reverse("reservation-list")
+
+    def detail_url(self, reservation_or_pk):
+        pk = (
+            reservation_or_pk.pk
+            if hasattr(reservation_or_pk, "pk")
+            else reservation_or_pk
+        )
+        return reverse(
+            "reservation-detail",
+            kwargs={"reservation_id": pk},
+        )
+
+    def cancel_url(self, reservation_or_pk):
+        pk = (
+            reservation_or_pk.pk
+            if hasattr(reservation_or_pk, "pk")
+            else reservation_or_pk
+        )
+        return reverse(
+            "reservation-cancel",
+            kwargs={"reservation_id": pk},
+        )
+
+    def test_student_can_create_reservation(self):
+        response = self.client_for(self.student).post(
+            self.create_url(self.published_event),
+            {"category_id": self.published_category.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(
+            set(response.data.keys()),
+            {
+                "id",
+                "event",
+                "category",
+                "status",
+                "created_at",
+                "updated_at",
+                "cancelled_at",
+            },
+        )
+        self.assertEqual(response.data["event"]["id"], self.published_event.pk)
+        self.assertEqual(
+            response.data["event"]["title"],
+            self.published_event.title,
+        )
+        self.assertEqual(
+            response.data["category"]["id"],
+            self.published_category.pk,
+        )
+        self.assertEqual(
+            response.data["category"]["category_type"],
+            TicketCategory.CategoryType.STANDARD,
+        )
+        self.assertEqual(
+            response.data["category"]["total_quota"],
+            self.published_category.total_quota,
+        )
+        self.assertEqual(
+            response.data["status"],
+            Reservation.Status.CONFIRMED,
+        )
+        self.assertIsNone(response.data["cancelled_at"])
+        self.assertIsNotNone(response.data["created_at"])
+        self.assertIsNotNone(response.data["updated_at"])
+        self.assertNotIn("student", response.data)
+
+        reservation = Reservation.objects.get(pk=response.data["id"])
+        self.assertEqual(reservation.student, self.student)
+        self.assertEqual(reservation.event, self.published_event)
+        self.assertEqual(reservation.category, self.published_category)
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_anonymous_user_cannot_access_reservation_endpoints(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+        client = self.client_for()
+        requests = [
+            (
+                "post",
+                self.create_url(self.published_event),
+                {"category_id": self.published_category.pk},
+            ),
+            ("get", self.list_url(), None),
+            ("get", self.detail_url(reservation), None),
+            ("post", self.cancel_url(reservation), None),
+        ]
+        for method, url, payload in requests:
+            with self.subTest(method=method, url=url):
+                if payload is None:
+                    response = getattr(client, method)(url)
+                else:
+                    response = getattr(client, method)(
+                        url,
+                        payload,
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, 401)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(Reservation.objects.count(), 1)
+
+    def test_organizer_cannot_access_reservation_endpoints(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+        client = self.client_for(self.organizer)
+        requests = [
+            (
+                "post",
+                self.create_url(self.published_event),
+                {"category_id": self.published_category.pk},
+            ),
+            ("get", self.list_url(), None),
+            ("get", self.detail_url(reservation), None),
+            ("post", self.cancel_url(reservation), None),
+        ]
+        for method, url, payload in requests:
+            with self.subTest(method=method, url=url):
+                if payload is None:
+                    response = getattr(client, method)(url)
+                else:
+                    response = getattr(client, method)(
+                        url,
+                        payload,
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, 403)
+                self.assertIn("detail", response.data)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(Reservation.objects.count(), 1)
+
+    def test_invalid_category_id_returns_400(self):
+        for invalid_category_id in (999999, "not-an-id", 0):
+            with self.subTest(category_id=invalid_category_id):
+                response = self.client_for(self.student).post(
+                    self.create_url(self.published_event),
+                    {"category_id": invalid_category_id},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("category_id", response.data)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_missing_category_id_returns_400(self):
+        response = self.client_for(self.student).post(
+            self.create_url(self.published_event),
+            {},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("category_id", response.data)
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_protected_fields_are_rejected_on_reservation_creation(self):
+        protected_values = {
+            "id": 999,
+            "student": self.other_student.pk,
+            "student_id": self.other_student.pk,
+            "event": self.draft_event.pk,
+            "event_id": self.draft_event.pk,
+            "category": self.published_category.pk,
+            "status": Reservation.Status.CANCELLED,
+            "created_at": timezone.now().isoformat(),
+            "updated_at": timezone.now().isoformat(),
+            "cancelled_at": timezone.now().isoformat(),
+            "unexpected": "value",
+        }
+        for field, value in protected_values.items():
+            with self.subTest(field=field):
+                payload = {
+                    "category_id": self.published_category.pk,
+                    field: value,
+                }
+                response = self.client_for(self.student).post(
+                    self.create_url(self.published_event),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field, response.data)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_malformed_reservation_request_bodies_return_400(self):
+        client = self.client_for(self.student)
+        url = self.create_url(self.published_event)
+        responses = [
+            client.post(url, [], format="json"),
+            client.post(url, data="{bad", content_type="application/json"),
+            client.post(url),
+        ]
+        for response in responses:
+            self.assertEqual(response.status_code, 400)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_unpublished_events_cannot_be_reserved(self):
+        cases = (
+            (self.draft_event, self.draft_category),
+            (self.cancelled_event, self.cancelled_category),
+            (self.completed_event, self.completed_category),
+        )
+        for event, category in cases:
+            with self.subTest(status=event.status):
+                response = self.client_for(self.student).post(
+                    self.create_url(event),
+                    {"category_id": category.pk},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("detail", response.data)
+
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_category_from_another_event_returns_400(self):
+        other_event = self.create_event("Other Published Event")
+        other_category = self.create_category(other_event)
+
+        response = self.client_for(self.student).post(
+            self.create_url(self.published_event),
+            {"category_id": other_category.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("detail", response.data)
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_nonexistent_event_returns_404(self):
+        response = self.client_for(self.student).post(
+            self.create_url(999999),
+            {"category_id": self.published_category.pk},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("detail", response.data)
+        self.assertEqual(Reservation.objects.count(), 0)
+
+    def test_full_quota_returns_409(self):
+        event = self.create_event("Full Quota Event")
+        category = self.create_category(event, total_quota=1)
+        create_reservation(self.other_student, event.pk, category.pk)
+
+        response = self.client_for(self.student).post(
+            self.create_url(event),
+            {"category_id": category.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("detail", response.data)
+        self.assertEqual(
+            Reservation.objects.filter(
+                category=category,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_duplicate_active_reservation_returns_409(self):
+        create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.student).post(
+            self.create_url(self.published_event),
+            {"category_id": self.published_category.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("detail", response.data)
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=self.published_event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_student_can_reserve_again_after_cancellation(self):
+        client = self.client_for(self.student)
+        first_response = client.post(
+            self.create_url(self.published_event),
+            {"category_id": self.published_category.pk},
+            format="json",
+        )
+        self.assertEqual(first_response.status_code, 201)
+        first_id = first_response.data["id"]
+
+        cancel_response = client.post(self.cancel_url(first_id))
+        self.assertEqual(cancel_response.status_code, 200)
+
+        second_response = client.post(
+            self.create_url(self.published_event),
+            {"category_id": self.published_category.pk},
+            format="json",
+        )
+        self.assertEqual(second_response.status_code, 201)
+        self.assertNotEqual(second_response.data["id"], first_id)
+        self.assertEqual(
+            second_response.data["status"],
+            Reservation.Status.CONFIRMED,
+        )
+
+        first = Reservation.objects.get(pk=first_id)
+        self.assertEqual(first.status, Reservation.Status.CANCELLED)
+        self.assertEqual(Reservation.objects.count(), 2)
+
+    def test_student_sees_only_own_reservations(self):
+        own_reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+        other_reservation = create_reservation(
+            self.other_student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.student).get(self.list_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            [own_reservation.pk],
+        )
+        self.assertNotIn(other_reservation.pk, [item["id"] for item in response.data])
+
+    def test_list_returns_empty_list_for_student_without_reservations(self):
+        response = self.client_for(self.third_student).get(self.list_url())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+    def test_list_orders_reservations_newest_first_deterministically(self):
+        event_two = self.create_event("Second Ordering Event")
+        event_three = self.create_event("Third Ordering Event")
+        category_two = self.create_category(event_two)
+        category_three = self.create_category(event_three)
+        first = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+        second = create_reservation(
+            self.student,
+            event_two.pk,
+            category_two.pk,
+        )
+        third = create_reservation(
+            self.student,
+            event_three.pk,
+            category_three.pk,
+        )
+        earlier = timezone.now() - timedelta(hours=1)
+        same_time = timezone.now()
+        Reservation.objects.filter(pk=first.pk).update(created_at=earlier)
+        Reservation.objects.filter(pk=second.pk).update(created_at=same_time)
+        Reservation.objects.filter(pk=third.pk).update(created_at=same_time)
+
+        response = self.client_for(self.student).get(self.list_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            [third.pk, second.pk, first.pk],
+        )
+
+    def test_list_exposes_nested_event_and_category_representation(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.student).get(self.list_url())
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data[0]
+        self.assertEqual(item["id"], reservation.pk)
+        self.assertEqual(
+            item["event"],
+            {
+                "id": self.published_event.pk,
+                "title": self.published_event.title,
+                "location": self.published_event.location,
+                "start_date": item["event"]["start_date"],
+                "end_date": item["event"]["end_date"],
+                "status": self.published_event.status,
+            },
+        )
+        self.assertEqual(
+            item["category"],
+            {
+                "id": self.published_category.pk,
+                "category_type": self.published_category.category_type,
+                "total_quota": self.published_category.total_quota,
+            },
+        )
+        self.assertNotIn("student", item)
+
+    def test_owner_can_retrieve_reservation(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.student).get(
+            self.detail_url(reservation)
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], reservation.pk)
+        self.assertEqual(response.data["event"]["id"], self.published_event.pk)
+        self.assertEqual(
+            response.data["category"]["id"],
+            self.published_category.pk,
+        )
+        self.assertEqual(response.data["status"], Reservation.Status.CONFIRMED)
+
+    def test_other_student_cannot_retrieve_reservation(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.other_student).get(
+            self.detail_url(reservation)
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_nonexistent_reservation_returns_404(self):
+        response = self.client_for(self.student).get(
+            self.detail_url(999999)
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_owner_can_cancel_reservation(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+        fixed_now = timezone.now()
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now,
+        ):
+            response = self.client_for(self.student).post(
+                self.cancel_url(reservation)
+            )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["id"], reservation.pk)
+        self.assertEqual(
+            response.data["status"],
+            Reservation.Status.CANCELLED,
+        )
+        self.assertIsNotNone(response.data["cancelled_at"])
+        self.assertEqual(
+            response.data["event"]["id"],
+            self.published_event.pk,
+        )
+        self.assertEqual(
+            response.data["category"]["id"],
+            self.published_category.pk,
+        )
+
+        stored = Reservation.objects.get(pk=reservation.pk)
+        self.assertEqual(stored.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(stored.cancelled_at)
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+
+    def test_other_student_cannot_cancel_reservation(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.other_student).post(
+            self.cancel_url(reservation)
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_organizer_cannot_cancel_reservation(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+
+        response = self.client_for(self.organizer).post(
+            self.cancel_url(reservation)
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_second_cancellation_returns_409(self):
+        reservation = create_reservation(
+            self.student,
+            self.published_event.pk,
+            self.published_category.pk,
+        )
+        client = self.client_for(self.student)
+        first_response = client.post(self.cancel_url(reservation))
+        self.assertEqual(first_response.status_code, 200)
+        first_cancelled_at = first_response.data["cancelled_at"]
+
+        second_response = client.post(self.cancel_url(reservation))
+
+        self.assertEqual(second_response.status_code, 409)
+        self.assertIn("detail", second_response.data)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(first_cancelled_at)
+        self.assertEqual(
+            reservation.cancelled_at,
+            datetime.fromisoformat(
+                first_cancelled_at.replace("Z", "+00:00")
+            ),
+        )
+
+    def test_cancelling_nonexistent_reservation_returns_404(self):
+        response = self.client_for(self.student).post(
+            self.cancel_url(999999)
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("detail", response.data)
+
+    def test_released_quota_can_be_reserved_again(self):
+        event = self.create_event("Released Quota Event")
+        category = self.create_category(event, total_quota=1)
+        client = self.client_for(self.student)
+        first_response = client.post(
+            self.create_url(event),
+            {"category_id": category.pk},
+            format="json",
+        )
+        self.assertEqual(first_response.status_code, 201)
+
+        cancel_response = client.post(
+            self.cancel_url(first_response.data["id"])
+        )
+        self.assertEqual(cancel_response.status_code, 200)
+
+        second_response = self.client_for(self.other_student).post(
+            self.create_url(event),
+            {"category_id": category.pk},
+            format="json",
+        )
+        self.assertEqual(second_response.status_code, 201)
+        self.assertEqual(
+            Reservation.objects.filter(
+                category=category,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_create_reservation_service_errors_map_to_http_statuses(self):
+        cases = (
+            (ReservationPermissionError("permission denied"), 403),
+            (ReservationNotFoundError("missing resource"), 404),
+            (ReservationValidationError("validation failed"), 400),
+            (ReservationConflictError("conflict occurred"), 409),
+        )
+        for exc, expected_status in cases:
+            with self.subTest(error=type(exc).__name__):
+                with patch(
+                    "events.views.create_reservation",
+                    side_effect=exc,
+                ):
+                    response = self.client_for(self.student).post(
+                        self.create_url(self.published_event),
+                        {"category_id": self.published_category.pk},
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(response.data["detail"], str(exc))
+
+    def test_cancel_reservation_service_errors_map_to_http_statuses(self):
+        cases = (
+            (ReservationPermissionError("permission denied"), 403),
+            (ReservationNotFoundError("missing resource"), 404),
+            (ReservationValidationError("validation failed"), 400),
+            (ReservationConflictError("conflict occurred"), 409),
+        )
+        for exc, expected_status in cases:
+            with self.subTest(error=type(exc).__name__):
+                with patch(
+                    "events.views.cancel_reservation",
+                    side_effect=exc,
+                ):
+                    response = self.client_for(self.student).post(
+                        self.cancel_url(123)
+                    )
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(response.data["detail"], str(exc))
+
+    def test_unexpected_service_errors_are_not_swallowed(self):
+        with patch(
+            "events.views.create_reservation",
+            side_effect=RuntimeError("unexpected create failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client_for(self.student).post(
+                    self.create_url(self.published_event),
+                    {"category_id": self.published_category.pk},
+                    format="json",
+                )
+
+        with patch(
+            "events.views.cancel_reservation",
+            side_effect=RuntimeError("unexpected cancel failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client_for(self.student).post(
+                    self.cancel_url(123)
+                )
