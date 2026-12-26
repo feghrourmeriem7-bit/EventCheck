@@ -14,8 +14,13 @@ from rest_framework.test import APIClient
 
 from users.models import User
 
-from .admin import EventAdmin, TicketCategoryAdmin, TicketCategoryInline
-from .models import Event, TicketCategory
+from .admin import (
+    EventAdmin,
+    ReservationAdmin,
+    TicketCategoryAdmin,
+    TicketCategoryInline,
+)
+from .models import Event, Reservation, TicketCategory
 from .serializers import (
     EventCreateSerializer,
     EventSerializer,
@@ -3593,3 +3598,688 @@ class TicketCategoryAPITests(TestCase):
         ):
             with self.subTest(field=forbidden_field):
                 self.assertNotIn(forbidden_field, response.data)
+
+
+class ReservationModelTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="reservation-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="reservation-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.other_student = User.objects.create_user(
+            email="reservation-other-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+    def create_event(self, title="Reservation Event", organizer=None):
+        event = Event(
+            organizer=organizer or self.organizer,
+            title=title,
+            location="Main Hall",
+            start_date=self.start,
+            end_date=self.end,
+        )
+        event.full_clean()
+        event.save()
+        return event
+
+    def create_category(
+        self,
+        event,
+        category_type=TicketCategory.CategoryType.STANDARD,
+        total_quota=10,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def make_reservation(
+        self,
+        *,
+        student=None,
+        event=None,
+        category=None,
+        **overrides,
+    ):
+        if event is None:
+            event = self.create_event()
+        if category is None:
+            category = self.create_category(event)
+        data = {
+            "student": student or self.student,
+            "event": event,
+            "category": category,
+        }
+        data.update(overrides)
+        return Reservation(**data)
+
+    def create_reservation(
+        self,
+        *,
+        student=None,
+        event=None,
+        category=None,
+        **overrides,
+    ):
+        reservation = self.make_reservation(
+            student=student,
+            event=event,
+            category=category,
+            **overrides,
+        )
+        reservation.full_clean()
+        reservation.save()
+        return reservation
+
+    def test_create_confirmed_reservation_with_defaults(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = Reservation(
+            student=self.student,
+            event=event,
+            category=category,
+        )
+        reservation.full_clean()
+        reservation.save()
+        reservation.refresh_from_db()
+
+        self.assertIsNotNone(reservation.pk)
+        self.assertEqual(reservation.student, self.student)
+        self.assertEqual(reservation.event, event)
+        self.assertEqual(reservation.category, category)
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+        self.assertIsNotNone(reservation.created_at)
+        self.assertIsNotNone(reservation.updated_at)
+
+    def test_reservation_related_names(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = self.create_reservation(event=event, category=category)
+
+        self.assertEqual(list(self.student.reservations.all()), [reservation])
+        self.assertEqual(list(event.reservations.all()), [reservation])
+        self.assertEqual(list(category.reservations.all()), [reservation])
+        self.assertEqual(
+            self.student.reservations.get(pk=reservation.pk),
+            reservation,
+        )
+
+    def test_expected_fields_and_field_types(self):
+        self.assertEqual(
+            {field.name for field in Reservation._meta.concrete_fields},
+            {
+                "id",
+                "student",
+                "event",
+                "category",
+                "status",
+                "created_at",
+                "updated_at",
+                "cancelled_at",
+            },
+        )
+
+        id_field = Reservation._meta.get_field("id")
+        self.assertIsInstance(id_field, models.BigAutoField)
+        self.assertTrue(id_field.primary_key)
+
+        student_field = Reservation._meta.get_field("student")
+        self.assertIsInstance(student_field, models.ForeignKey)
+        self.assertIs(student_field.related_model, User)
+        self.assertIs(student_field.remote_field.on_delete, models.PROTECT)
+        self.assertEqual(student_field.remote_field.related_name, "reservations")
+
+        event_field = Reservation._meta.get_field("event")
+        self.assertIsInstance(event_field, models.ForeignKey)
+        self.assertIs(event_field.related_model, Event)
+        self.assertIs(event_field.remote_field.on_delete, models.CASCADE)
+        self.assertEqual(event_field.remote_field.related_name, "reservations")
+
+        category_field = Reservation._meta.get_field("category")
+        self.assertIsInstance(category_field, models.ForeignKey)
+        self.assertIs(category_field.related_model, TicketCategory)
+        self.assertIs(category_field.remote_field.on_delete, models.PROTECT)
+        self.assertEqual(category_field.remote_field.related_name, "reservations")
+
+        status_field = Reservation._meta.get_field("status")
+        self.assertIsInstance(status_field, models.CharField)
+        self.assertEqual(status_field.max_length, 20)
+        self.assertEqual(list(status_field.choices), list(Reservation.Status.choices))
+        self.assertEqual(status_field.default, Reservation.Status.CONFIRMED)
+
+        created_at_field = Reservation._meta.get_field("created_at")
+        self.assertIsInstance(created_at_field, models.DateTimeField)
+        self.assertTrue(created_at_field.auto_now_add)
+
+        updated_at_field = Reservation._meta.get_field("updated_at")
+        self.assertIsInstance(updated_at_field, models.DateTimeField)
+        self.assertTrue(updated_at_field.auto_now)
+
+        cancelled_at_field = Reservation._meta.get_field("cancelled_at")
+        self.assertIsInstance(cancelled_at_field, models.DateTimeField)
+        self.assertTrue(cancelled_at_field.null)
+        self.assertTrue(cancelled_at_field.blank)
+        self.assertIsNone(Reservation().cancelled_at)
+
+        for forbidden_field in (
+            "price",
+            "payment",
+            "remaining_quantity",
+            "reserved_quantity",
+            "available_quantity",
+        ):
+            with self.subTest(field=forbidden_field):
+                with self.assertRaises(FieldDoesNotExist):
+                    Reservation._meta.get_field(forbidden_field)
+
+    def test_status_choices_are_defined(self):
+        self.assertEqual(
+            list(Reservation.Status.values),
+            ["CONFIRMED", "CANCELLED"],
+        )
+        self.assertNotEqual(
+            set(Reservation.Status.values),
+            set(User.Role.values),
+        )
+
+    def test_missing_required_relationships_are_rejected(self):
+        reservation = Reservation()
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        message_dict = context.exception.message_dict
+        for field_name in ("student", "event", "category"):
+            with self.subTest(field=field_name):
+                self.assertIn(field_name, message_dict)
+
+    def test_nonexistent_relationship_ids_are_rejected(self):
+        reservation = Reservation(
+            student_id=999991,
+            event_id=999992,
+            category_id=999993,
+        )
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        message_dict = context.exception.message_dict
+        for field_name in ("student", "event", "category"):
+            with self.subTest(field=field_name):
+                self.assertIn(field_name, message_dict)
+
+    def test_organizer_cannot_own_reservation(self):
+        reservation = self.make_reservation(student=self.organizer)
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        message_dict = context.exception.message_dict
+        self.assertIn("student", message_dict)
+        self.assertIn(
+            "Student must have the STUDENT role.",
+            message_dict["student"],
+        )
+
+    def test_category_from_same_event_is_accepted(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = self.create_reservation(event=event, category=category)
+        self.assertEqual(reservation.category.event_id, reservation.event_id)
+
+    def test_category_from_another_event_is_rejected(self):
+        event = self.create_event(title="Event A")
+        other_event = self.create_event(title="Event B")
+        other_category = self.create_category(other_event)
+        reservation = self.make_reservation(
+            event=event,
+            category=other_category,
+        )
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        message_dict = context.exception.message_dict
+        self.assertIn("category", message_dict)
+        self.assertIn(
+            "Selected category must belong to the selected event.",
+            message_dict["category"],
+        )
+
+    def test_confirmed_reservation_without_cancelled_at_is_valid(self):
+        reservation = self.create_reservation(
+            status=Reservation.Status.CONFIRMED,
+            cancelled_at=None,
+        )
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_confirmed_reservation_with_cancelled_at_is_rejected(self):
+        reservation = self.make_reservation(
+            status=Reservation.Status.CONFIRMED,
+            cancelled_at=timezone.now(),
+        )
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        message_dict = context.exception.message_dict
+        self.assertIn("cancelled_at", message_dict)
+        self.assertIn(
+            "Confirmed reservations must not have a cancellation timestamp.",
+            message_dict["cancelled_at"],
+        )
+
+    def test_cancelled_reservation_with_cancelled_at_is_valid(self):
+        cancelled_at = timezone.now()
+        reservation = self.create_reservation(
+            status=Reservation.Status.CANCELLED,
+            cancelled_at=cancelled_at,
+        )
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertEqual(reservation.cancelled_at, cancelled_at)
+
+    def test_cancelled_reservation_without_cancelled_at_is_rejected(self):
+        reservation = self.make_reservation(
+            status=Reservation.Status.CANCELLED,
+            cancelled_at=None,
+        )
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        message_dict = context.exception.message_dict
+        self.assertIn("cancelled_at", message_dict)
+        self.assertIn(
+            "Cancelled reservations must have a cancellation timestamp.",
+            message_dict["cancelled_at"],
+        )
+
+    def test_invalid_status_rejected_by_validation(self):
+        reservation = self.make_reservation(status="INVALID")
+        with self.assertRaises(ValidationError) as context:
+            reservation.full_clean()
+        self.assertIn("status", context.exception.message_dict)
+
+    def test_invalid_status_rejected_by_database_constraint(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Reservation.objects.create(
+                    student=self.student,
+                    event=event,
+                    category=category,
+                    status="INVALID",
+                    cancelled_at=None,
+                )
+
+    def test_confirmed_with_cancelled_at_rejected_by_database_constraint(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Reservation.objects.create(
+                    student=self.student,
+                    event=event,
+                    category=category,
+                    status=Reservation.Status.CONFIRMED,
+                    cancelled_at=timezone.now(),
+                )
+
+    def test_cancelled_without_cancelled_at_rejected_by_database_constraint(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Reservation.objects.create(
+                    student=self.student,
+                    event=event,
+                    category=category,
+                    status=Reservation.Status.CANCELLED,
+                    cancelled_at=None,
+                )
+
+    def test_second_confirmed_reservation_rejected_by_validation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        self.create_reservation(event=event, category=category)
+        duplicate = self.make_reservation(event=event, category=category)
+        with self.assertRaises(ValidationError) as context:
+            duplicate.full_clean()
+        self.assertIn(
+            "uniq_active_reservation_student_event",
+            str(context.exception),
+        )
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_second_confirmed_reservation_rejected_by_database_constraint(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        self.create_reservation(event=event, category=category)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Reservation.objects.create(
+                    student=self.student,
+                    event=event,
+                    category=category,
+                    status=Reservation.Status.CONFIRMED,
+                )
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_student_can_reserve_again_after_cancellation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        first = self.create_reservation(event=event, category=category)
+        first.status = Reservation.Status.CANCELLED
+        first.cancelled_at = timezone.now()
+        first.full_clean()
+        first.save()
+
+        second = self.create_reservation(event=event, category=category)
+        first.refresh_from_db()
+        self.assertEqual(first.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(first.cancelled_at)
+        self.assertEqual(second.status, Reservation.Status.CONFIRMED)
+        self.assertNotEqual(first.pk, second.pk)
+
+    def test_multiple_cancelled_reservations_are_allowed(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        first = self.create_reservation(
+            event=event,
+            category=category,
+            status=Reservation.Status.CANCELLED,
+            cancelled_at=timezone.now() - timedelta(hours=2),
+        )
+        second = self.create_reservation(
+            event=event,
+            category=category,
+            status=Reservation.Status.CANCELLED,
+            cancelled_at=timezone.now() - timedelta(hours=1),
+        )
+        self.assertEqual(first.status, Reservation.Status.CANCELLED)
+        self.assertEqual(second.status, Reservation.Status.CANCELLED)
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CANCELLED,
+            ).count(),
+            2,
+        )
+
+    def test_different_students_can_reserve_same_event(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        first = self.create_reservation(
+            student=self.student,
+            event=event,
+            category=category,
+        )
+        second = self.create_reservation(
+            student=self.other_student,
+            event=event,
+            category=category,
+        )
+        self.assertNotEqual(first.student, second.student)
+        self.assertEqual(
+            Reservation.objects.filter(event=event).count(),
+            2,
+        )
+
+    def test_student_can_reserve_different_events(self):
+        first_event = self.create_event(title="First Event")
+        first_category = self.create_category(first_event)
+        second_event = self.create_event(title="Second Event")
+        second_category = self.create_category(second_event)
+
+        first = self.create_reservation(
+            event=first_event,
+            category=first_category,
+        )
+        second = self.create_reservation(
+            event=second_event,
+            category=second_category,
+        )
+        self.assertNotEqual(first.event, second.event)
+        self.assertEqual(
+            Reservation.objects.filter(student=self.student).count(),
+            2,
+        )
+
+    def test_different_categories_same_event_reject_duplicate_active(self):
+        event = self.create_event()
+        standard = self.create_category(
+            event,
+            TicketCategory.CategoryType.STANDARD,
+        )
+        student_category = self.create_category(
+            event,
+            TicketCategory.CategoryType.STUDENT,
+        )
+        self.create_reservation(event=event, category=standard)
+
+        duplicate = self.make_reservation(event=event, category=student_category)
+        with self.assertRaises(ValidationError):
+            duplicate.full_clean()
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Reservation.objects.create(
+                    student=self.student,
+                    event=event,
+                    category=student_category,
+                    status=Reservation.Status.CONFIRMED,
+                )
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_database_constraints_are_defined(self):
+        constraints = Reservation._meta.constraints
+        unique_constraints = [
+            constraint
+            for constraint in constraints
+            if isinstance(constraint, models.UniqueConstraint)
+        ]
+        check_constraints = [
+            constraint
+            for constraint in constraints
+            if isinstance(constraint, models.CheckConstraint)
+        ]
+        self.assertEqual(len(unique_constraints), 1)
+        unique_constraint = unique_constraints[0]
+        self.assertEqual(
+            unique_constraint.name,
+            "uniq_active_reservation_student_event",
+        )
+        self.assertEqual(unique_constraint.fields, ("student", "event"))
+        self.assertEqual(
+            unique_constraint.condition,
+            models.Q(status="CONFIRMED"),
+        )
+        self.assertEqual(
+            {constraint.name for constraint in check_constraints},
+            {
+                "reservation_status_valid",
+                "reservation_cancelled_at_consistent",
+            },
+        )
+
+    def test_deleting_student_with_reservations_is_protected(self):
+        reservation = self.create_reservation()
+        with self.assertRaises(ProtectedError):
+            self.student.delete()
+        self.assertTrue(User.objects.filter(pk=self.student.pk).exists())
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+
+    def test_deleting_category_with_reservations_is_protected(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = self.create_reservation(event=event, category=category)
+        with self.assertRaises(ProtectedError):
+            category.delete()
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+        self.assertTrue(Event.objects.filter(pk=event.pk).exists())
+
+    def test_deleting_event_cascades_to_its_reservations(self):
+        event = self.create_event(title="Event To Delete")
+        category = self.create_category(event)
+        reservation = self.create_reservation(event=event, category=category)
+
+        other_event = self.create_event(title="Other Event")
+        other_category = self.create_category(other_event)
+        other_reservation = self.create_reservation(
+            student=self.other_student,
+            event=other_event,
+            category=other_category,
+        )
+
+        event.delete()
+
+        self.assertFalse(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        self.assertTrue(
+            Reservation.objects.filter(pk=other_reservation.pk).exists()
+        )
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=other_category.pk).exists()
+        )
+        self.assertTrue(Event.objects.filter(pk=other_event.pk).exists())
+        self.assertTrue(User.objects.filter(pk=self.student.pk).exists())
+
+    def test_event_queryset_delete_cascades_to_reservations(self):
+        event = self.create_event(title="Queryset Delete Event")
+        category = self.create_category(event)
+        reservation = self.create_reservation(event=event, category=category)
+
+        other_event = self.create_event(title="Other Queryset Event")
+        other_category = self.create_category(other_event)
+        other_reservation = self.create_reservation(
+            student=self.other_student,
+            event=other_event,
+            category=other_category,
+        )
+
+        Event.objects.filter(pk=event.pk).delete()
+
+        self.assertFalse(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        self.assertTrue(
+            Reservation.objects.filter(pk=other_reservation.pk).exists()
+        )
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=other_category.pk).exists()
+        )
+        self.assertTrue(Event.objects.filter(pk=other_event.pk).exists())
+
+    def test_deleting_unrelated_category_and_event_behaves_correctly(self):
+        event = self.create_event(title="Reserved Event")
+        reserved_category = self.create_category(event)
+        unused_category = self.create_category(
+            event,
+            TicketCategory.CategoryType.STUDENT,
+        )
+        reservation = self.create_reservation(
+            event=event,
+            category=reserved_category,
+        )
+
+        unused_category.delete()
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=unused_category.pk).exists()
+        )
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=reserved_category.pk).exists()
+        )
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+        self.assertTrue(Event.objects.filter(pk=event.pk).exists())
+
+        unrelated_event = self.create_event(title="Unrelated Event")
+        unrelated_category = self.create_category(unrelated_event)
+        unrelated_event.delete()
+        self.assertFalse(
+            Event.objects.filter(pk=unrelated_event.pk).exists()
+        )
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=unrelated_category.pk).exists()
+        )
+        self.assertTrue(
+            Reservation.objects.filter(pk=reservation.pk).exists()
+        )
+
+
+class ReservationAdminTests(TestCase):
+    def test_reservation_is_registered_with_expected_configuration(self):
+        model_admin = admin.site._registry[Reservation]
+        self.assertIsInstance(model_admin, ReservationAdmin)
+        self.assertEqual(
+            model_admin.list_display,
+            (
+                "id",
+                "student",
+                "event",
+                "category",
+                "status",
+                "created_at",
+                "cancelled_at",
+            ),
+        )
+        self.assertEqual(
+            model_admin.list_filter,
+            ("status", "created_at"),
+        )
+        self.assertEqual(
+            model_admin.search_fields,
+            ("student__email", "event__title"),
+        )
+        self.assertEqual(
+            model_admin.list_select_related,
+            ("student", "event", "category"),
+        )
+        self.assertEqual(model_admin.date_hierarchy, "created_at")
+        self.assertEqual(
+            model_admin.readonly_fields,
+            ("id", "created_at", "updated_at"),
+        )

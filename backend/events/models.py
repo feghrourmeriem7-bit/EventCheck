@@ -1,7 +1,21 @@
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.core.validators import MinValueValidator
-from django.db import models
+from django.db import models, transaction
+
+
+class EventQuerySet(models.QuerySet):
+    def delete(self):
+        # Reservation.category uses PROTECT, which otherwise blocks event
+        # deletion even though Reservation.event uses CASCADE.
+        using = self.db
+        with transaction.atomic(using=using):
+            event_ids = list(self.values_list("pk", flat=True))
+            if event_ids:
+                Reservation.objects.using(using).filter(
+                    event_id__in=event_ids
+                ).delete()
+            return super().delete()
 
 
 class Event(models.Model):
@@ -49,6 +63,8 @@ class Event(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = EventQuerySet.as_manager()
+
     class Meta:
         indexes = [
             models.Index(fields=["organizer"]),
@@ -87,6 +103,17 @@ class Event(models.Model):
 
         if errors:
             raise ValidationError(errors)
+
+    def delete(self, using=None, keep_parents=False):
+        # Delete event reservations first so TicketCategory PROTECT does not
+        # block the event CASCADE while direct category deletion stays safe.
+        using = using or self._state.db
+        with transaction.atomic(using=using):
+            if self.pk is not None:
+                Reservation.objects.using(using).filter(
+                    event_id=self.pk
+                ).delete()
+            return super().delete(using=using, keep_parents=keep_parents)
 
     def __str__(self):
         return self.title
@@ -136,3 +163,120 @@ class TicketCategory(models.Model):
 
     def __str__(self):
         return f"{self.event} - {self.category_type}"
+
+
+class Reservation(models.Model):
+    """A student's free reservation for an event ticket category."""
+
+    class Status(models.TextChoices):
+        CONFIRMED = "CONFIRMED", "Confirmed"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="reservations",
+    )
+    event = models.ForeignKey(
+        Event,
+        on_delete=models.CASCADE,
+        related_name="reservations",
+    )
+    category = models.ForeignKey(
+        TicketCategory,
+        on_delete=models.PROTECT,
+        related_name="reservations",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.CONFIRMED,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        # Event/category consistency is validated in clean() because
+        # Django CheckConstraints cannot reference columns on related
+        # tables. Future reservation services must call full_clean()
+        # inside an atomic transaction with appropriate row locking.
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=["CONFIRMED", "CANCELLED"],
+                ),
+                name="reservation_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        status="CONFIRMED",
+                        cancelled_at__isnull=True,
+                    )
+                    | models.Q(
+                        status="CANCELLED",
+                        cancelled_at__isnull=False,
+                    )
+                ),
+                name="reservation_cancelled_at_consistent",
+            ),
+            models.UniqueConstraint(
+                fields=["student", "event"],
+                condition=models.Q(status="CONFIRMED"),
+                name="uniq_active_reservation_student_event",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+
+        if self.student_id:
+            try:
+                student = self.student
+            except ObjectDoesNotExist:
+                errors["student"] = "Selected student does not exist."
+            else:
+                if student.role != student.Role.STUDENT:
+                    errors["student"] = "Student must have the STUDENT role."
+
+        if self.event_id:
+            try:
+                self.event
+            except ObjectDoesNotExist:
+                errors["event"] = "Selected event does not exist."
+
+        category = None
+        if self.category_id:
+            try:
+                category = self.category
+            except ObjectDoesNotExist:
+                errors["category"] = "Selected category does not exist."
+
+        if (
+            category is not None
+            and self.event_id is not None
+            and category.event_id != self.event_id
+        ):
+            errors["category"] = (
+                "Selected category must belong to the selected event."
+            )
+
+        if self.status == self.Status.CONFIRMED:
+            if self.cancelled_at is not None:
+                errors["cancelled_at"] = (
+                    "Confirmed reservations must not have a cancellation "
+                    "timestamp."
+                )
+        elif self.status == self.Status.CANCELLED:
+            if self.cancelled_at is None:
+                errors["cancelled_at"] = (
+                    "Cancelled reservations must have a cancellation timestamp."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.student} - {self.event} ({self.status})"
