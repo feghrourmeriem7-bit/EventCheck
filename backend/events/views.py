@@ -38,6 +38,7 @@ from .ticket_services import (
     TicketScanPermissionError,
     scan_ticket,
 )
+from .weather_services import get_event_weather
 
 
 _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -249,6 +250,17 @@ def event_detail(request, pk):
     updated = serializer.save()
     return Response(
         EventSerializer(updated).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def event_weather(request, pk):
+    """Retrieve forecast availability for a visible event."""
+    event = get_object_or_404(_visible_events_for(request.user), pk=pk)
+    return Response(
+        get_event_weather(event),
         status=status.HTTP_200_OK,
     )
 

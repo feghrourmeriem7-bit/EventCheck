@@ -7,6 +7,7 @@ from .views import (
     event_detail,
     event_list_create,
     event_publish,
+    event_weather,
     reservation_create,
     ticket_category_detail,
     ticket_category_list_create,
@@ -15,6 +16,7 @@ from .views import (
 urlpatterns = [
     path("", event_list_create, name="event-list"),
     path("<int:pk>/", event_detail, name="event-detail"),
+    path("<int:pk>/weather/", event_weather, name="event-weather"),
     path("<int:pk>/publish/", event_publish, name="event-publish"),
     path("<int:pk>/cancel/", event_cancel, name="event-cancel"),
     path("<int:pk>/complete/", event_complete, name="event-complete"),

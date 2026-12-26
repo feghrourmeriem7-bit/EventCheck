@@ -1,13 +1,25 @@
 import hashlib
 import hmac
+import json
+import socket
 import uuid
-from datetime import datetime, time, timedelta
+from datetime import (
+    date,
+    datetime,
+    time,
+    timedelta,
+    timezone as datetime_timezone,
+)
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser
+from django.core.cache import cache
 from django.core.exceptions import (
     FieldDoesNotExist,
     ImproperlyConfigured,
@@ -53,6 +65,16 @@ from .ticket_services import (
     issue_ticket,
     scan_ticket,
     verify_ticket_qr_payload,
+)
+from . import weather_services
+from .weather_services import (
+    ATTRIBUTION,
+    DAILY_FIELDS,
+    MAX_RESPONSE_BYTES,
+    OPEN_METEO_CACHE_KEY_PREFIX,
+    OPEN_METEO_CACHE_TTL_SECONDS,
+    OPEN_METEO_FORECAST_URL,
+    get_event_weather,
 )
 
 
@@ -7343,3 +7365,2207 @@ class TicketScanAPITests(TicketScanTestsBase):
                     set(response.data.keys()),
                     {"result"},
                 )
+
+
+FIXED_NOW = datetime(2026, 12, 26, 10, 0, tzinfo=datetime_timezone.utc)
+EXPECTED_FORECAST_DAY_FIELDS = frozenset(
+    {
+        "date",
+        "weather_code",
+        "temperature_max_c",
+        "temperature_min_c",
+        "precipitation_probability_max_percent",
+        "precipitation_sum_mm",
+        "wind_speed_max_kmh",
+        "wind_gusts_max_kmh",
+        "uv_index_max",
+    }
+)
+
+
+class FakeOpenMeteoResponse:
+    def __init__(self, body, status=200):
+        if isinstance(body, bytes):
+            self.body = body
+        else:
+            self.body = json.dumps(body).encode("utf-8")
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self.body
+        return self.body[:size]
+
+    def getcode(self):
+        return self.status
+
+
+def forecast_dates(start_date=date(2026, 12, 26), days=16):
+    return [start_date + timedelta(days=offset) for offset in range(days)]
+
+
+def make_provider_payload(
+    dates,
+    *,
+    timezone_name="Europe/Berlin",
+    daily_overrides=None,
+    omit_variables=(),
+):
+    date_strings = [
+        value.isoformat() if isinstance(value, date) else value
+        for value in dates
+    ]
+    count = len(date_strings)
+    daily = {
+        "time": date_strings,
+        "weather_code": [3] * count,
+        "temperature_2m_max": [18.5] * count,
+        "temperature_2m_min": [9.2] * count,
+        "precipitation_probability_max": [20] * count,
+        "precipitation_sum": [0.0] * count,
+        "wind_speed_10m_max": [15.0] * count,
+        "wind_gusts_10m_max": [23.0] * count,
+        "uv_index_max": [3.0] * count,
+    }
+    if daily_overrides:
+        daily.update(daily_overrides)
+    for variable in omit_variables:
+        daily.pop(variable, None)
+    return {
+        "latitude": 36.7538,
+        "longitude": 3.0588,
+        "timezone": timezone_name,
+        "utc_offset_seconds": 3600,
+        "daily_units": {
+            "time": "iso8601",
+            "weather_code": "wmo code",
+            "temperature_2m_max": "°C",
+        },
+        "daily": daily,
+    }
+
+
+class WeatherServiceTestBase(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="weather-service-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+
+    def setUp(self):
+        cache.clear()
+
+    def make_event(self, **overrides):
+        start = overrides.pop(
+            "start_date",
+            FIXED_NOW + timedelta(days=1),
+        )
+        end = overrides.pop(
+            "end_date",
+            start + timedelta(hours=2),
+        )
+        data = {
+            "organizer": self.organizer,
+            "title": "Weather Service Event",
+            "location": "Outdoor Field",
+            "start_date": start,
+            "end_date": end,
+            "is_outdoor": True,
+            "latitude": Decimal("36.753800"),
+            "longitude": Decimal("3.058800"),
+            "status": Event.Status.PUBLISHED,
+        }
+        data.update(overrides)
+        return Event(**data)
+
+    def call_without_http(self, event, *, now=FIXED_NOW):
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=now,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=AssertionError("Unexpected HTTP request"),
+            ) as urlopen,
+        ):
+            result = get_event_weather(event)
+        return result, urlopen
+
+    def fetch_weather(
+        self,
+        event,
+        payload=None,
+        *,
+        now=FIXED_NOW,
+        side_effect=None,
+        response=None,
+    ):
+        if response is None:
+            if payload is None:
+                payload = make_provider_payload(forecast_dates())
+            response = FakeOpenMeteoResponse(payload)
+        with patch(
+            "events.weather_services.timezone.now",
+            return_value=now,
+        ):
+            if side_effect is not None:
+                with patch(
+                    "urllib.request.urlopen",
+                    side_effect=side_effect,
+                ) as urlopen:
+                    result = get_event_weather(event)
+            else:
+                with patch(
+                    "urllib.request.urlopen",
+                    return_value=response,
+                ) as urlopen:
+                    result = get_event_weather(event)
+        return result, urlopen
+
+
+class WeatherServiceEligibilityTests(WeatherServiceTestBase):
+    def test_outdoor_event_with_valid_coordinates_returns_forecast(self):
+        event = self.make_event()
+
+        result, urlopen = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["timezone"], "Europe/Berlin")
+        self.assertEqual(len(result["forecast"]), 1)
+        self.assertEqual(result["forecast"][0]["date"], "2026-12-27")
+        self.assertEqual(result["attribution"], ATTRIBUTION)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_coordinate_boundary_values_are_accepted(self):
+        boundaries = (
+            (Decimal("-90"), Decimal("-180")),
+            (Decimal("90"), Decimal("180")),
+            (Decimal("-90.000000"), Decimal("180.000000")),
+        )
+        for latitude, longitude in boundaries:
+            with self.subTest(latitude=latitude, longitude=longitude):
+                cache.clear()
+                event = self.make_event(
+                    latitude=latitude,
+                    longitude=longitude,
+                )
+                payload = make_provider_payload(
+                    forecast_dates(),
+                    timezone_name="UTC",
+                )
+                result, urlopen = self.fetch_weather(event, payload)
+                self.assertTrue(result["available"])
+                self.assertEqual(urlopen.call_count, 1)
+
+    def test_indoor_event_returns_indoor_event_without_http_request(self):
+        event = self.make_event(is_outdoor=False)
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "INDOOR_EVENT"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_missing_latitude_returns_missing_coordinates(self):
+        event = self.make_event(latitude=None)
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "MISSING_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_missing_longitude_returns_missing_coordinates(self):
+        event = self.make_event(longitude=None)
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "MISSING_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_latitude_below_minus_90_is_invalid(self):
+        event = self.make_event(latitude=Decimal("-90.000001"))
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "INVALID_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_latitude_above_90_is_invalid(self):
+        event = self.make_event(latitude=Decimal("90.000001"))
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "INVALID_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_longitude_below_minus_180_is_invalid(self):
+        event = self.make_event(longitude=Decimal("-180.000001"))
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "INVALID_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_longitude_above_180_is_invalid(self):
+        event = self.make_event(longitude=Decimal("180.000001"))
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "INVALID_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_non_finite_coordinates_are_invalid(self):
+        invalid_values = (
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        )
+        for value in invalid_values:
+            for field in ("latitude", "longitude"):
+                with self.subTest(value=value, field=field):
+                    event = self.make_event(**{field: value})
+                    result, urlopen = self.call_without_http(event)
+                    self.assertEqual(
+                        result,
+                        {
+                            "available": False,
+                            "reason": "INVALID_COORDINATES",
+                        },
+                    )
+                    self.assertEqual(urlopen.call_count, 0)
+
+    def test_zero_coordinates_are_accepted(self):
+        event = self.make_event(
+            latitude=Decimal("0.000000"),
+            longitude=Decimal("-0.000000"),
+        )
+        payload = make_provider_payload(
+            forecast_dates(),
+            timezone_name="UTC",
+        )
+
+        result, urlopen = self.fetch_weather(event, payload)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(urlopen.call_count, 1)
+        request = urlopen.call_args.args[0]
+        query = parse_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["latitude"], ["0"])
+        self.assertEqual(query["longitude"], ["0"])
+
+
+class WeatherServiceWindowTests(WeatherServiceTestBase):
+    def test_event_starting_today_is_eligible(self):
+        start = FIXED_NOW + timedelta(hours=2)
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+            latitude=Decimal("36.753800"),
+            longitude=Decimal("3.058800"),
+        )
+        payload = make_provider_payload(
+            forecast_dates(),
+            timezone_name="UTC",
+        )
+
+        result, urlopen = self.fetch_weather(event, payload)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["forecast"][0]["date"], "2026-12-26")
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_event_starting_within_seven_days_is_eligible(self):
+        start = FIXED_NOW + timedelta(days=3)
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+        )
+
+        result, urlopen = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["forecast"][0]["date"], "2026-12-29")
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_event_starting_exactly_seven_days_from_now_is_eligible_without_display_date(self):
+        start = FIXED_NOW + timedelta(days=7)
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+        )
+
+        result, urlopen = self.fetch_weather(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_event_starting_beyond_seven_days_is_outside_window(self):
+        start = FIXED_NOW + timedelta(days=7, seconds=1)
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+        )
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "OUTSIDE_FORECAST_WINDOW"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_ended_event_is_outside_window(self):
+        end = FIXED_NOW - timedelta(hours=1)
+        event = self.make_event(
+            start_date=end - timedelta(hours=2),
+            end_date=end,
+        )
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "OUTSIDE_FORECAST_WINDOW"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_ongoing_event_remains_eligible(self):
+        event = self.make_event(
+            start_date=FIXED_NOW - timedelta(days=1),
+            end_date=FIXED_NOW + timedelta(days=1),
+        )
+
+        result, urlopen = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_no_provider_call_for_ineligible_events(self):
+        beyond_window = self.make_event(
+            start_date=FIXED_NOW + timedelta(days=8),
+            end_date=FIXED_NOW + timedelta(days=8, hours=2),
+        )
+        past = self.make_event(
+            start_date=FIXED_NOW - timedelta(days=2),
+            end_date=FIXED_NOW - timedelta(days=1),
+        )
+        for event in (beyond_window, past):
+            with self.subTest(title=event.title, start=event.start_date):
+                result, urlopen = self.call_without_http(event)
+                self.assertEqual(
+                    result["reason"],
+                    "OUTSIDE_FORECAST_WINDOW",
+                )
+                self.assertEqual(urlopen.call_count, 0)
+
+
+class WeatherServiceMultiDayTests(WeatherServiceTestBase):
+    def test_multi_day_event_returns_matching_forecast_dates(self):
+        event = self.make_event(
+            start_date=datetime(
+                2026,
+                12,
+                27,
+                10,
+                tzinfo=datetime_timezone.utc,
+            ),
+            end_date=datetime(
+                2026,
+                12,
+                29,
+                15,
+                tzinfo=datetime_timezone.utc,
+            ),
+        )
+
+        result, urlopen = self.fetch_weather(event)
+
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-27", "2026-12-28", "2026-12-29"],
+        )
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_only_approved_seven_day_display_window_is_returned(self):
+        event = self.make_event(
+            start_date=FIXED_NOW + timedelta(days=1),
+            end_date=FIXED_NOW + timedelta(days=12),
+        )
+
+        result, _ = self.fetch_weather(event)
+
+        selected_dates = [day["date"] for day in result["forecast"]]
+        self.assertEqual(
+            selected_dates,
+            [
+                "2026-12-27",
+                "2026-12-28",
+                "2026-12-29",
+                "2026-12-30",
+                "2026-12-31",
+                "2027-01-01",
+            ],
+        )
+        self.assertNotIn("2027-01-02", selected_dates)
+
+    def test_ongoing_event_excludes_past_days(self):
+        event = self.make_event(
+            start_date=FIXED_NOW - timedelta(days=2),
+            end_date=FIXED_NOW + timedelta(days=2),
+        )
+
+        result, _ = self.fetch_weather(event)
+
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-26", "2026-12-27", "2026-12-28"],
+        )
+
+    def test_event_beyond_provider_horizon_returns_available_dates_only(self):
+        event = self.make_event(
+            start_date=datetime(
+                2026,
+                12,
+                27,
+                10,
+                tzinfo=datetime_timezone.utc,
+            ),
+            end_date=datetime(
+                2027,
+                1,
+                6,
+                15,
+                tzinfo=datetime_timezone.utc,
+            ),
+        )
+        payload = make_provider_payload(
+            [
+                date(2026, 12, 27),
+                date(2026, 12, 28),
+                date(2026, 12, 29),
+            ]
+        )
+
+        result, _ = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-27", "2026-12-28", "2026-12-29"],
+        )
+
+    def test_missing_overlapping_days_are_not_invented(self):
+        event = self.make_event(
+            start_date=datetime(
+                2026,
+                12,
+                27,
+                10,
+                tzinfo=datetime_timezone.utc,
+            ),
+            end_date=datetime(
+                2026,
+                12,
+                29,
+                15,
+                tzinfo=datetime_timezone.utc,
+            ),
+        )
+        payload = make_provider_payload(
+            [date(2026, 12, 27), date(2026, 12, 29)]
+        )
+
+        result, _ = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-27", "2026-12-29"],
+        )
+
+    def test_empty_matching_forecast_returns_weather_unavailable(self):
+        event = self.make_event(
+            start_date=datetime(
+                2026,
+                12,
+                27,
+                10,
+                tzinfo=datetime_timezone.utc,
+            ),
+            end_date=datetime(
+                2026,
+                12,
+                27,
+                12,
+                tzinfo=datetime_timezone.utc,
+            ),
+        )
+        payload = make_provider_payload(
+            [date(2027, 1, 5), date(2027, 1, 6)]
+        )
+
+        result, urlopen = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertEqual(urlopen.call_count, 1)
+
+
+class WeatherServiceDisplayWindowBoundaryTests(WeatherServiceTestBase):
+    def test_today_is_included_in_forecast_display_window(self):
+        event = self.make_event(
+            start_date=FIXED_NOW,
+            end_date=FIXED_NOW + timedelta(hours=2),
+        )
+
+        result, _ = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-26"],
+        )
+
+    def test_today_plus_six_days_is_included_in_forecast_display_window(self):
+        start = FIXED_NOW + timedelta(days=6)
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+        )
+
+        result, _ = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2027-01-01"],
+        )
+
+    def test_today_plus_seven_days_is_excluded_from_forecast_display_window(self):
+        start = FIXED_NOW + timedelta(days=7)
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+        )
+        payload = make_provider_payload(
+            [date(2027, 1, 1), date(2027, 1, 2)],
+            timezone_name="Europe/Berlin",
+        )
+
+        result, urlopen = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_forecast_response_never_contains_more_than_seven_calendar_dates(self):
+        event = self.make_event(
+            start_date=FIXED_NOW - timedelta(days=1),
+            end_date=FIXED_NOW + timedelta(days=10),
+        )
+        payload = make_provider_payload(
+            forecast_dates(date(2026, 12, 25), days=17),
+            timezone_name="Europe/Berlin",
+        )
+
+        result, _ = self.fetch_weather(event, payload)
+
+        selected_dates = [day["date"] for day in result["forecast"]]
+        self.assertEqual(
+            selected_dates,
+            [
+                "2026-12-26",
+                "2026-12-27",
+                "2026-12-28",
+                "2026-12-29",
+                "2026-12-30",
+                "2026-12-31",
+                "2027-01-01",
+            ],
+        )
+        self.assertEqual(len(selected_dates), 7)
+        self.assertNotIn("2026-12-25", selected_dates)
+        self.assertNotIn("2027-01-02", selected_dates)
+
+    def test_multi_day_event_dates_are_still_intersected_with_display_window(self):
+        inside_start = FIXED_NOW + timedelta(days=2)
+        event_inside = self.make_event(
+            start_date=inside_start,
+            end_date=inside_start + timedelta(days=2),
+        )
+
+        inside_result, _ = self.fetch_weather(event_inside)
+        self.assertEqual(
+            [day["date"] for day in inside_result["forecast"]],
+            ["2026-12-28", "2026-12-29", "2026-12-30"],
+        )
+
+        cache.clear()
+        overflow_start = FIXED_NOW + timedelta(days=5)
+        event_overflow = self.make_event(
+            start_date=overflow_start,
+            end_date=FIXED_NOW + timedelta(days=9),
+        )
+
+        overflow_result, _ = self.fetch_weather(event_overflow)
+        self.assertEqual(
+            [day["date"] for day in overflow_result["forecast"]],
+            ["2026-12-31", "2027-01-01"],
+        )
+
+
+class WeatherServiceTimezoneTests(WeatherServiceTestBase):
+    def test_utc_date_differs_from_local_forecast_date(self):
+        now = datetime(
+            2026,
+            12,
+            26,
+            20,
+            0,
+            tzinfo=datetime_timezone.utc,
+        )
+        start = datetime(
+            2026,
+            12,
+            26,
+            23,
+            30,
+            tzinfo=datetime_timezone.utc,
+        )
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=2),
+        )
+        payload = make_provider_payload(
+            [date(2026, 12, 26), date(2026, 12, 27)],
+            timezone_name="Europe/Berlin",
+        )
+
+        result, _ = self.fetch_weather(event, payload, now=now)
+
+        local_date = start.astimezone(ZoneInfo("Europe/Berlin")).date()
+        self.assertEqual(local_date, date(2026, 12, 27))
+        self.assertEqual(start.date(), date(2026, 12, 26))
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-27"],
+        )
+
+    def test_event_near_midnight_utc_maps_to_local_forecast_date(self):
+        now = datetime(
+            2026,
+            12,
+            26,
+            12,
+            0,
+            tzinfo=datetime_timezone.utc,
+        )
+        start = datetime(
+            2026,
+            12,
+            27,
+            2,
+            0,
+            tzinfo=datetime_timezone.utc,
+        )
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=1),
+        )
+        payload = make_provider_payload(
+            [date(2026, 12, 26), date(2026, 12, 27)],
+            timezone_name="America/New_York",
+        )
+
+        result, _ = self.fetch_weather(event, payload, now=now)
+
+        local_date = start.astimezone(ZoneInfo("America/New_York")).date()
+        self.assertEqual(start.date(), date(2026, 12, 27))
+        self.assertEqual(local_date, date(2026, 12, 26))
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-12-26"],
+        )
+        self.assertEqual(result["timezone"], "America/New_York")
+
+    def test_dst_boundary_uses_zoneinfo_for_local_dates(self):
+        now = datetime(
+            2026,
+            3,
+            27,
+            10,
+            0,
+            tzinfo=datetime_timezone.utc,
+        )
+        start = datetime(
+            2026,
+            3,
+            29,
+            1,
+            30,
+            tzinfo=datetime_timezone.utc,
+        )
+        event = self.make_event(
+            start_date=start,
+            end_date=start + timedelta(hours=1, minutes=30),
+        )
+        payload = make_provider_payload(
+            forecast_dates(date(2026, 3, 27), days=7),
+            timezone_name="Europe/Berlin",
+        )
+
+        result, _ = self.fetch_weather(event, payload, now=now)
+
+        berlin_start = start.astimezone(ZoneInfo("Europe/Berlin"))
+        self.assertEqual(berlin_start.date(), date(2026, 3, 29))
+        self.assertEqual(berlin_start.utcoffset(), timedelta(hours=2))
+        self.assertEqual(
+            [day["date"] for day in result["forecast"]],
+            ["2026-03-29"],
+        )
+
+    def test_invalid_provider_timezone_returns_weather_unavailable(self):
+        invalid_timezones = ("Invalid/Zone", "Mars/Olympus", "", None, 123)
+        for timezone_name in invalid_timezones:
+            with self.subTest(timezone_name=timezone_name):
+                cache.clear()
+                event = self.make_event()
+                payload = make_provider_payload(
+                    forecast_dates(),
+                    timezone_name=timezone_name,
+                )
+                result, urlopen = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+                self.assertEqual(urlopen.call_count, 1)
+
+
+class WeatherServiceProviderTests(WeatherServiceTestBase):
+    def test_successful_response_maps_every_requested_variable(self):
+        event = self.make_event()
+        payload = make_provider_payload(
+            [date(2026, 12, 27)],
+            daily_overrides={
+                "weather_code": [2],
+                "temperature_2m_max": [18.5],
+                "temperature_2m_min": [9.2],
+                "precipitation_probability_max": [20],
+                "precipitation_sum": [0.0],
+                "wind_speed_10m_max": [15.0],
+                "wind_gusts_10m_max": [23.0],
+                "uv_index_max": [3.0],
+            },
+        )
+
+        result, _ = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            result["forecast"],
+            [
+                {
+                    "date": "2026-12-27",
+                    "weather_code": 2,
+                    "temperature_max_c": 18.5,
+                    "temperature_min_c": 9.2,
+                    "precipitation_probability_max_percent": 20.0,
+                    "precipitation_sum_mm": 0.0,
+                    "wind_speed_max_kmh": 15.0,
+                    "wind_gusts_max_kmh": 23.0,
+                    "uv_index_max": 3.0,
+                }
+            ],
+        )
+        self.assertEqual(
+            set(result["forecast"][0].keys()),
+            set(EXPECTED_FORECAST_DAY_FIELDS),
+        )
+        self.assertIsInstance(result["forecast"][0]["weather_code"], int)
+
+    def test_request_includes_expected_query_parameters(self):
+        event = self.make_event()
+
+        _, urlopen = self.fetch_weather(event)
+
+        request = urlopen.call_args.args[0]
+        parsed_url = urlparse(request.full_url)
+        query = parse_qs(parsed_url.query)
+        self.assertEqual(
+            f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}",
+            OPEN_METEO_FORECAST_URL,
+        )
+        self.assertEqual(query["latitude"], ["36.7538"])
+        self.assertEqual(query["longitude"], ["3.0588"])
+        self.assertEqual(
+            query["daily"],
+            [",".join(name for name, _ in DAILY_FIELDS)],
+        )
+        self.assertEqual(query["timezone"], ["auto"])
+        self.assertEqual(query["forecast_days"], ["16"])
+        self.assertEqual(
+            set(query.keys()),
+            {"latitude", "longitude", "daily", "timezone", "forecast_days"},
+        )
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_header("Accept"), "application/json")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 5)
+
+    def test_request_uses_timezone_auto_and_forecast_days_16(self):
+        event = self.make_event()
+
+        _, urlopen = self.fetch_weather(event)
+
+        request = urlopen.call_args.args[0]
+        query = parse_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["timezone"], ["auto"])
+        self.assertEqual(query["forecast_days"], ["16"])
+
+    def test_timeout_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        errors = (
+            TimeoutError("timeout-secret-marker"),
+            socket.timeout("socket-timeout-secret-marker"),
+            URLError("url-timeout-secret-marker"),
+        )
+        for error in errors:
+            with self.subTest(error=repr(error)):
+                cache.clear()
+                result, urlopen = self.fetch_weather(
+                    event,
+                    side_effect=error,
+                )
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+                self.assertEqual(urlopen.call_count, 1)
+
+    def test_http_429_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        error = HTTPError(
+            OPEN_METEO_FORECAST_URL,
+            429,
+            "rate-limit-secret-marker",
+            hdrs=None,
+            fp=None,
+        )
+
+        result, _ = self.fetch_weather(event, side_effect=error)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+    def test_http_500_and_503_map_to_weather_unavailable(self):
+        event = self.make_event()
+        for status_code in (500, 503):
+            with self.subTest(status_code=status_code):
+                cache.clear()
+                error = HTTPError(
+                    OPEN_METEO_FORECAST_URL,
+                    status_code,
+                    "server-error-secret-marker",
+                    hdrs=None,
+                    fp=None,
+                )
+                result, _ = self.fetch_weather(event, side_effect=error)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_non_200_response_status_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        payload = make_provider_payload(forecast_dates())
+        response = FakeOpenMeteoResponse(payload, status=503)
+
+        result, _ = self.fetch_weather(event, response=response)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+    def test_invalid_json_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        response = FakeOpenMeteoResponse(b'{"daily": invalid json marker')
+
+        result, _ = self.fetch_weather(event, response=response)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+    def test_invalid_utf8_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        response = FakeOpenMeteoResponse(b"\xff\xfeinvalid-utf8-marker")
+
+        result, _ = self.fetch_weather(event, response=response)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+    def test_missing_daily_object_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        payload_without_daily = make_provider_payload(forecast_dates())
+        payload_without_daily.pop("daily")
+        invalid_payloads = (
+            payload_without_daily,
+            {"timezone": "Europe/Berlin", "daily": []},
+            {"timezone": "Europe/Berlin", "daily": "not-an-object"},
+        )
+        for payload in invalid_payloads:
+            with self.subTest(payload_type=type(payload.get("daily")).__name__):
+                cache.clear()
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_missing_daily_variable_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        for provider_name, _ in DAILY_FIELDS:
+            with self.subTest(provider_name=provider_name):
+                cache.clear()
+                payload = make_provider_payload(
+                    forecast_dates(),
+                    omit_variables=(provider_name,),
+                )
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_empty_or_missing_time_list_maps_to_weather_unavailable(self):
+        event = self.make_event()
+        empty_payload = make_provider_payload([])
+        missing_time_payload = make_provider_payload([date(2026, 12, 27)])
+        missing_time_payload["daily"].pop("time")
+        for label, payload in (
+            ("empty", empty_payload),
+            ("missing", missing_time_payload),
+        ):
+            with self.subTest(case=label):
+                cache.clear()
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_mismatched_daily_array_lengths_map_to_unavailable(self):
+        event = self.make_event()
+        payload = make_provider_payload(forecast_dates())
+        payload["daily"]["temperature_2m_max"] = [18.5]
+
+        result, _ = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+    def test_invalid_or_non_chronological_dates_map_to_unavailable(self):
+        event = self.make_event()
+        invalid_date_cases = (
+            ["not-a-date"],
+            ["2026-12-99"],
+            ["20261227"],
+            ["2026-12-28", "2026-12-27"],
+            ["2026-12-27", "2026-12-27"],
+            [20261227],
+        )
+        for raw_dates in invalid_date_cases:
+            with self.subTest(dates=raw_dates):
+                cache.clear()
+                all_arrays = {
+                    provider_name: [3] * len(raw_dates)
+                    for provider_name, _ in DAILY_FIELDS
+                }
+                payload = make_provider_payload(
+                    raw_dates,
+                    daily_overrides=all_arrays,
+                )
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_non_numeric_values_map_to_weather_unavailable(self):
+        event = self.make_event()
+        invalid_values = ("18.5", None, [], {}, {"value": 18.5})
+        for invalid_value in invalid_values:
+            with self.subTest(value=repr(invalid_value)):
+                cache.clear()
+                payload = make_provider_payload(
+                    [date(2026, 12, 27)],
+                    daily_overrides={
+                        "temperature_2m_max": [invalid_value],
+                    },
+                )
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_boolean_values_are_not_accepted_as_numbers(self):
+        event = self.make_event()
+        for provider_name, _ in DAILY_FIELDS:
+            with self.subTest(provider_name=provider_name):
+                cache.clear()
+                payload = make_provider_payload(
+                    [date(2026, 12, 27)],
+                    daily_overrides={provider_name: [True]},
+                )
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_non_finite_values_map_to_weather_unavailable(self):
+        event = self.make_event()
+        invalid_numbers = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**400,
+        )
+        for invalid_number in invalid_numbers:
+            with self.subTest(value=repr(invalid_number)):
+                cache.clear()
+                payload = make_provider_payload(
+                    [date(2026, 12, 27)],
+                    daily_overrides={
+                        "temperature_2m_max": [invalid_number],
+                    },
+                )
+                result, _ = self.fetch_weather(event, payload)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_non_integer_weather_code_is_rejected(self):
+        event = self.make_event()
+        payload = make_provider_payload(
+            [date(2026, 12, 27)],
+            daily_overrides={"weather_code": [3.5]},
+        )
+
+        result, _ = self.fetch_weather(event, payload)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+    def test_non_object_json_root_maps_to_unavailable(self):
+        event = self.make_event()
+        for root_value in ([], "string-root", 123, None):
+            with self.subTest(root=repr(root_value)):
+                cache.clear()
+                response = FakeOpenMeteoResponse(root_value)
+                result, _ = self.fetch_weather(event, response=response)
+                self.assertEqual(
+                    result,
+                    {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+                )
+
+    def test_excessive_response_body_size_is_rejected(self):
+        event = self.make_event()
+        oversized = FakeOpenMeteoResponse(b"x" * (MAX_RESPONSE_BYTES + 1))
+
+        result, _ = self.fetch_weather(event, response=oversized)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertIsNone(
+            cache.get(f"{OPEN_METEO_CACHE_KEY_PREFIX}:36.7538:3.0588")
+        )
+
+    def test_upstream_error_details_are_not_returned_by_service(self):
+        event = self.make_event()
+        marker = "secret-upstream-marker"
+        error = HTTPError(
+            OPEN_METEO_FORECAST_URL,
+            500,
+            marker,
+            hdrs=None,
+            fp=None,
+        )
+
+        result, _ = self.fetch_weather(event, side_effect=error)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertNotIn(marker, json.dumps(result))
+
+    def test_unexpected_programming_error_is_not_swallowed(self):
+        event = self.make_event()
+
+        with self.assertRaises(RuntimeError):
+            self.fetch_weather(
+                event,
+                side_effect=RuntimeError("unexpected programming error"),
+            )
+
+
+class WeatherServiceCacheTests(WeatherServiceTestBase):
+    def test_first_call_invokes_http_and_second_call_uses_cache(self):
+        event = self.make_event()
+        payload = make_provider_payload(forecast_dates())
+        response = FakeOpenMeteoResponse(payload)
+
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=FIXED_NOW,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                return_value=response,
+            ) as urlopen,
+        ):
+            first = get_event_weather(event)
+            second = get_event_weather(event)
+
+        self.assertTrue(first["available"])
+        self.assertEqual(first, second)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_cached_provider_data_is_filtered_for_each_event(self):
+        first_event = self.make_event(
+            start_date=datetime(
+                2026,
+                12,
+                27,
+                10,
+                tzinfo=datetime_timezone.utc,
+            ),
+            end_date=datetime(
+                2026,
+                12,
+                27,
+                12,
+                tzinfo=datetime_timezone.utc,
+            ),
+        )
+        second_event = self.make_event(
+            start_date=datetime(
+                2026,
+                12,
+                28,
+                10,
+                tzinfo=datetime_timezone.utc,
+            ),
+            end_date=datetime(
+                2026,
+                12,
+                28,
+                12,
+                tzinfo=datetime_timezone.utc,
+            ),
+        )
+        payload = make_provider_payload(forecast_dates())
+        response = FakeOpenMeteoResponse(payload)
+
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=FIXED_NOW,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                return_value=response,
+            ) as urlopen,
+        ):
+            first = get_event_weather(first_event)
+            second = get_event_weather(second_event)
+
+        self.assertEqual(first["forecast"][0]["date"], "2026-12-27")
+        self.assertEqual(second["forecast"][0]["date"], "2026-12-28")
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_cache_key_uses_normalized_coordinates_and_version_prefix(self):
+        event = self.make_event()
+
+        with patch("events.weather_services.cache.set") as cache_set:
+            result, _ = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        cache_set.assert_called_once()
+        cache_key = cache_set.call_args.args[0]
+        self.assertEqual(cache_key, "weather:v1:forecast:36.7538:3.0588")
+        self.assertTrue(cache_key.startswith(OPEN_METEO_CACHE_KEY_PREFIX))
+        self.assertNotIn("000", cache_key)
+
+    def test_successful_data_uses_30_minute_cache_ttl(self):
+        event = self.make_event()
+
+        with patch("events.weather_services.cache.set") as cache_set:
+            result, _ = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        cache_set.assert_called_once()
+        self.assertEqual(OPEN_METEO_CACHE_TTL_SECONDS, 30 * 60)
+        self.assertEqual(cache_set.call_args.kwargs["timeout"], 1800)
+        cached_value = cache_set.call_args.args[1]
+        self.assertEqual(cached_value["timezone"], "Europe/Berlin")
+        self.assertEqual(len(cached_value["days"]), 16)
+
+    def test_failures_are_not_cached(self):
+        event = self.make_event()
+        error = HTTPError(
+            OPEN_METEO_FORECAST_URL,
+            503,
+            "server-error-secret-marker",
+            hdrs=None,
+            fp=None,
+        )
+
+        with patch("events.weather_services.cache.set") as cache_set:
+            result, _ = self.fetch_weather(event, side_effect=error)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        cache_set.assert_not_called()
+
+    def test_call_after_failure_requests_provider_again(self):
+        event = self.make_event()
+        payload = make_provider_payload(forecast_dates())
+        error = HTTPError(
+            OPEN_METEO_FORECAST_URL,
+            503,
+            "server-error-secret-marker",
+            hdrs=None,
+            fp=None,
+        )
+        responses = [error, FakeOpenMeteoResponse(payload)]
+
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=FIXED_NOW,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=responses,
+            ) as urlopen,
+        ):
+            first = get_event_weather(event)
+            second = get_event_weather(event)
+
+        self.assertEqual(
+            first,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertTrue(second["available"])
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_expired_cache_triggers_new_http_call(self):
+        event = self.make_event()
+        payload = make_provider_payload(forecast_dates())
+        response = FakeOpenMeteoResponse(payload)
+        cache_key = f"{OPEN_METEO_CACHE_KEY_PREFIX}:36.7538:3.0588"
+
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=FIXED_NOW,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                return_value=response,
+            ) as urlopen,
+        ):
+            first = get_event_weather(event)
+            cached_value = cache.get(cache_key)
+            self.assertIsNotNone(cached_value)
+            cache.set(cache_key, cached_value, timeout=0)
+            self.assertIsNone(cache.get(cache_key))
+            second = get_event_weather(event)
+
+        self.assertTrue(first["available"])
+        self.assertTrue(second["available"])
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_cache_get_failure_falls_back_to_provider_request(self):
+        event = self.make_event()
+
+        with patch.object(
+            weather_services.cache,
+            "get",
+            side_effect=RuntimeError("cache-secret-marker"),
+        ):
+            result, urlopen = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertNotIn("cache-secret-marker", json.dumps(result))
+
+    def test_cache_set_failure_does_not_break_response(self):
+        event = self.make_event()
+
+        with patch.object(
+            weather_services.cache,
+            "set",
+            side_effect=RuntimeError("cache-secret-marker"),
+        ):
+            result, urlopen = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertNotIn("cache-secret-marker", json.dumps(result))
+
+    def test_malformed_cached_forecast_is_treated_as_miss(self):
+        event = self.make_event()
+        cache_key = f"{OPEN_METEO_CACHE_KEY_PREFIX}:36.7538:3.0588"
+        cache.set(cache_key, {"unexpected": "cached-shape"})
+
+        result, urlopen = self.fetch_weather(event)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(urlopen.call_count, 1)
+
+
+class WeatherServiceStatusTests(WeatherServiceTestBase):
+    def test_cancelled_event_returns_event_not_active_without_http(self):
+        event = self.make_event(status=Event.Status.CANCELLED)
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "EVENT_NOT_ACTIVE"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_completed_event_returns_event_not_active_without_http(self):
+        event = self.make_event(status=Event.Status.COMPLETED)
+
+        result, urlopen = self.call_without_http(event)
+
+        self.assertEqual(
+            result,
+            {"available": False, "reason": "EVENT_NOT_ACTIVE"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+
+class WeatherEventAPITestBase(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="weather-api-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="weather-api-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="weather-api-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+
+        cls.published_outdoor = cls.create_event(
+            cls.organizer,
+            "Published Outdoor",
+        )
+        cls.draft_own = cls.create_event(
+            cls.organizer,
+            "Draft Own",
+            status_value=Event.Status.DRAFT,
+        )
+        cls.cancelled_own = cls.create_event(
+            cls.organizer,
+            "Cancelled Own",
+            status_value=Event.Status.CANCELLED,
+        )
+        cls.completed_own = cls.create_event(
+            cls.organizer,
+            "Completed Own",
+            status_value=Event.Status.COMPLETED,
+        )
+        cls.published_other = cls.create_event(
+            cls.other_organizer,
+            "Published Other",
+        )
+        cls.draft_other = cls.create_event(
+            cls.other_organizer,
+            "Draft Other",
+            status_value=Event.Status.DRAFT,
+        )
+        cls.cancelled_other = cls.create_event(
+            cls.other_organizer,
+            "Cancelled Other",
+            status_value=Event.Status.CANCELLED,
+        )
+        cls.indoor_published = cls.create_event(
+            cls.organizer,
+            "Indoor Published",
+            is_outdoor=False,
+        )
+        cls.missing_coords_published = cls.create_event(
+            cls.organizer,
+            "Missing Coordinates Published",
+            latitude=None,
+            longitude=None,
+        )
+        cls.invalid_coords_published = cls.create_event(
+            cls.organizer,
+            "Invalid Coordinates Published",
+            latitude=Decimal("95.000000"),
+        )
+        cls.outside_window_published = cls.create_event(
+            cls.organizer,
+            "Outside Window Published",
+            start_date=FIXED_NOW + timedelta(days=8),
+            end_date=FIXED_NOW + timedelta(days=8, hours=2),
+        )
+
+    @classmethod
+    def create_event(
+        cls,
+        organizer,
+        title,
+        *,
+        status_value=Event.Status.PUBLISHED,
+        is_outdoor=True,
+        latitude=Decimal("36.753800"),
+        longitude=Decimal("3.058800"),
+        start_date=None,
+        end_date=None,
+    ):
+        start = start_date or (FIXED_NOW + timedelta(days=1))
+        end = end_date or (start + timedelta(hours=2))
+        return Event.objects.create(
+            organizer=organizer,
+            title=title,
+            location="Outdoor Field",
+            start_date=start,
+            end_date=end,
+            is_outdoor=is_outdoor,
+            latitude=latitude,
+            longitude=longitude,
+            status=status_value,
+        )
+
+    def setUp(self):
+        cache.clear()
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def weather_url(self, event_or_pk):
+        pk = (
+            event_or_pk.pk
+            if hasattr(event_or_pk, "pk")
+            else event_or_pk
+        )
+        return reverse("event-weather", kwargs={"pk": pk})
+
+    def get_weather(
+        self,
+        client,
+        event_or_pk,
+        *,
+        now=FIXED_NOW,
+        payload=None,
+        side_effect=None,
+        response=None,
+    ):
+        url = self.weather_url(event_or_pk)
+        if response is None:
+            if payload is None:
+                payload = make_provider_payload(forecast_dates())
+            response = FakeOpenMeteoResponse(payload)
+        with patch(
+            "events.weather_services.timezone.now",
+            return_value=now,
+        ):
+            if side_effect is not None:
+                with patch(
+                    "urllib.request.urlopen",
+                    side_effect=side_effect,
+                ) as urlopen:
+                    api_response = client.get(url)
+            else:
+                with patch(
+                    "urllib.request.urlopen",
+                    return_value=response,
+                ) as urlopen:
+                    api_response = client.get(url)
+        return api_response, urlopen
+
+    def get_weather_without_http(
+        self,
+        client,
+        event_or_pk,
+        *,
+        now=FIXED_NOW,
+    ):
+        url = self.weather_url(event_or_pk)
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=now,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=AssertionError("Unexpected HTTP request"),
+            ) as urlopen,
+        ):
+            api_response = client.get(url)
+        return api_response, urlopen
+
+
+class WeatherEventAPITests(WeatherEventAPITestBase):
+    def test_anonymous_request_returns_401(self):
+        for event in (self.published_outdoor, self.draft_own):
+            with self.subTest(event=event.title):
+                response, urlopen = self.get_weather(
+                    APIClient(),
+                    event,
+                )
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(urlopen.call_count, 0)
+
+    def test_student_accesses_published_outdoor_event(self):
+        response, urlopen = self.get_weather(
+            self.client_for(self.student),
+            self.published_outdoor,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["available"])
+        self.assertEqual(response.data["timezone"], "Europe/Berlin")
+        self.assertEqual(
+            response.data["forecast"][0]["date"],
+            "2026-12-27",
+        )
+        self.assertEqual(
+            response.data["attribution"],
+            {
+                "text": "Weather data by Open-Meteo.com",
+                "url": "https://open-meteo.com/",
+            },
+        )
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_student_cannot_access_draft_event(self):
+        response, urlopen = self.get_weather_without_http(
+            self.client_for(self.student),
+            self.draft_own,
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_student_cannot_access_cancelled_or_completed_unpublished(self):
+        client = self.client_for(self.student)
+        for event in (self.cancelled_own, self.completed_own):
+            with self.subTest(event=event.title):
+                response, urlopen = self.get_weather_without_http(
+                    client,
+                    event,
+                )
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(urlopen.call_count, 0)
+
+    def test_organizer_accesses_own_draft_event(self):
+        response, urlopen = self.get_weather(
+            self.client_for(self.organizer),
+            self.draft_own,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["available"])
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_organizer_accesses_own_published_event(self):
+        response, urlopen = self.get_weather(
+            self.client_for(self.organizer),
+            self.published_outdoor,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["available"])
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_organizer_accesses_another_organizers_published_event(self):
+        response, urlopen = self.get_weather(
+            self.client_for(self.organizer),
+            self.published_other,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["available"])
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_organizer_cannot_access_another_organizers_unpublished_event(self):
+        client = self.client_for(self.organizer)
+        for event in (self.draft_other, self.cancelled_other):
+            with self.subTest(event=event.title):
+                response, urlopen = self.get_weather_without_http(
+                    client,
+                    event,
+                )
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(urlopen.call_count, 0)
+
+    def test_nonexistent_event_returns_404(self):
+        for user in (self.student, self.organizer):
+            with self.subTest(user=user.email):
+                response, urlopen = self.get_weather_without_http(
+                    self.client_for(user),
+                    999999,
+                )
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(urlopen.call_count, 0)
+
+    def test_indoor_event_returns_200_unavailable(self):
+        response, urlopen = self.get_weather_without_http(
+            self.client_for(self.student),
+            self.indoor_published,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"available": False, "reason": "INDOOR_EVENT"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_missing_coordinates_return_200_unavailable(self):
+        response, urlopen = self.get_weather_without_http(
+            self.client_for(self.student),
+            self.missing_coords_published,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"available": False, "reason": "MISSING_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_invalid_coordinates_return_200_unavailable(self):
+        response, urlopen = self.get_weather_without_http(
+            self.client_for(self.student),
+            self.invalid_coords_published,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"available": False, "reason": "INVALID_COORDINATES"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_outside_window_event_returns_200_unavailable(self):
+        response, urlopen = self.get_weather_without_http(
+            self.client_for(self.student),
+            self.outside_window_published,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"available": False, "reason": "OUTSIDE_FORECAST_WINDOW"},
+        )
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_cancelled_and_completed_events_return_200_unavailable(self):
+        client = self.client_for(self.organizer)
+        for event in (self.cancelled_own, self.completed_own):
+            with self.subTest(event=event.title):
+                response, urlopen = self.get_weather_without_http(
+                    client,
+                    event,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.data,
+                    {"available": False, "reason": "EVENT_NOT_ACTIVE"},
+                )
+                self.assertEqual(urlopen.call_count, 0)
+
+    def test_provider_timeout_returns_200_unavailable(self):
+        response, urlopen = self.get_weather(
+            self.client_for(self.student),
+            self.published_outdoor,
+            side_effect=TimeoutError("timeout-secret-marker"),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertNotIn(
+            "timeout-secret-marker",
+            response.content.decode("utf-8"),
+        )
+
+    def test_provider_http_failure_returns_200_unavailable(self):
+        error = HTTPError(
+            OPEN_METEO_FORECAST_URL,
+            503,
+            "api-error-secret-marker",
+            hdrs=None,
+            fp=None,
+        )
+
+        response, urlopen = self.get_weather(
+            self.client_for(self.student),
+            self.published_outdoor,
+            side_effect=error,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertNotIn(
+            "api-error-secret-marker",
+            response.content.decode("utf-8"),
+        )
+
+    def test_invalid_provider_response_returns_200_unavailable(self):
+        client = self.client_for(self.student)
+        invalid_responses = (
+            FakeOpenMeteoResponse(b"{invalid-json-secret-marker"),
+            FakeOpenMeteoResponse(
+                {
+                    "timezone": "Europe/Berlin",
+                    "daily": {
+                        "time": ["2026-12-27"],
+                    },
+                }
+            ),
+        )
+        for index, provider_response in enumerate(invalid_responses):
+            with self.subTest(response_index=index):
+                cache.clear()
+                response, urlopen = self.get_weather(
+                    client,
+                    self.published_outdoor,
+                    response=provider_response,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.data,
+                    {
+                        "available": False,
+                        "reason": "WEATHER_UNAVAILABLE",
+                    },
+                )
+                self.assertEqual(urlopen.call_count, 1)
+                content = response.content.decode("utf-8")
+                self.assertNotIn("invalid-json-secret-marker", content)
+                self.assertNotIn("Traceback", content)
+
+    def test_get_request_succeeds(self):
+        response, urlopen = self.get_weather(
+            self.client_for(self.student),
+            self.published_outdoor,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("application/json", response["Content-Type"])
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_non_get_methods_return_405(self):
+        client = self.client_for(self.organizer)
+        url = self.weather_url(self.published_outdoor)
+        methods = ("post", "put", "patch", "delete")
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("Unexpected HTTP request"),
+        ) as urlopen:
+            for method in methods:
+                with self.subTest(method=method):
+                    if method == "delete":
+                        response = getattr(client, method)(url)
+                    else:
+                        response = getattr(client, method)(
+                            url,
+                            {},
+                            format="json",
+                        )
+                    self.assertEqual(response.status_code, 405)
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_response_contains_only_approved_fields(self):
+        payload = make_provider_payload(forecast_dates())
+        payload["generationtime_ms"] = 0.123
+        payload["provider_secret_marker"] = "provider-secret-marker"
+        payload["daily"]["extra_variable"] = [
+            "extra-secret-marker"
+        ] * len(payload["daily"]["time"])
+        payload["daily_units"]["secret_unit"] = "secret-unit-marker"
+
+        response, _ = self.get_weather(
+            self.client_for(self.student),
+            self.published_outdoor,
+            payload=payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            set(response.data.keys()),
+            {"available", "timezone", "forecast", "attribution"},
+        )
+        self.assertIsInstance(response.data["forecast"], list)
+        for day in response.data["forecast"]:
+            self.assertEqual(
+                set(day.keys()),
+                set(EXPECTED_FORECAST_DAY_FIELDS),
+            )
+        self.assertEqual(
+            set(response.data["attribution"].keys()),
+            {"text", "url"},
+        )
+        content = response.content.decode("utf-8")
+        for marker in (
+            "provider-secret-marker",
+            "extra-secret-marker",
+            "secret-unit-marker",
+            "generationtime_ms",
+            "daily_units",
+            "api.open-meteo.com",
+        ):
+            self.assertNotIn(marker, content)
+
+        unavailable_response, _ = self.get_weather_without_http(
+            self.client_for(self.student),
+            self.indoor_published,
+        )
+        self.assertEqual(
+            set(unavailable_response.data.keys()),
+            {"available", "reason"},
+        )
+
+    def test_api_forecast_response_contains_at_most_seven_calendar_dates(self):
+        event = self.create_event(
+            self.organizer,
+            "Long Running Weather Event",
+            start_date=FIXED_NOW - timedelta(days=1),
+            end_date=FIXED_NOW + timedelta(days=10),
+        )
+        payload = make_provider_payload(
+            forecast_dates(date(2026, 12, 25), days=17),
+            timezone_name="Europe/Berlin",
+        )
+
+        response, urlopen = self.get_weather(
+            self.client_for(self.student),
+            event,
+            payload=payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["available"])
+        selected_dates = [
+            day["date"] for day in response.data["forecast"]
+        ]
+        self.assertEqual(
+            selected_dates,
+            [
+                "2026-12-26",
+                "2026-12-27",
+                "2026-12-28",
+                "2026-12-29",
+                "2026-12-30",
+                "2026-12-31",
+                "2027-01-01",
+            ],
+        )
+        self.assertEqual(len(selected_dates), 7)
+        self.assertNotIn("2027-01-02", selected_dates)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_attribution_metadata_is_present_for_available_forecasts(self):
+        response, _ = self.get_weather(
+            self.client_for(self.student),
+            self.published_outdoor,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data["attribution"],
+            {
+                "text": "Weather data by Open-Meteo.com",
+                "url": "https://open-meteo.com/",
+            },
+        )
+        content = response.content.decode("utf-8")
+        self.assertIn("Weather data by Open-Meteo.com", content)
+        self.assertIn("https://open-meteo.com/", content)
+
+    def test_response_does_not_leak_internal_or_sensitive_data(self):
+        event = self.create_event(
+            self.organizer,
+            "Sensitive Weather Title",
+        )
+        event_title = event.title
+        response, _ = self.get_weather(
+            self.client_for(self.student),
+            event,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode("utf-8")
+        self.assertIn("Weather data by Open-Meteo.com", content)
+        for marker in (
+            event_title,
+            self.organizer.email,
+            self.student.email,
+        ):
+            self.assertNotIn(marker, content)
+        for forbidden in (
+            "Traceback",
+            "weather_services",
+            "api.open-meteo.com",
+            "event_id",
+            "organizer",
+        ):
+            self.assertNotIn(forbidden, content)
+
+
+class WeatherIsolationTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.organizer = User.objects.create_user(
+            email="weather-isolation-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        self.student = User.objects.create_user(
+            email="weather-isolation-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        self.now = timezone.now()
+        self.event = Event.objects.create(
+            organizer=self.organizer,
+            title="Isolation Weather Event",
+            location="Outdoor Field",
+            start_date=self.now + timedelta(days=1),
+            end_date=self.now + timedelta(days=1, hours=2),
+            is_outdoor=True,
+            latitude=Decimal("36.753800"),
+            longitude=Decimal("3.058800"),
+            status=Event.Status.PUBLISHED,
+        )
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def weather_payload_for_event(self):
+        event_date = self.event.start_date.astimezone(
+            ZoneInfo("UTC")
+        ).date()
+        return make_provider_payload(
+            forecast_dates(event_date, days=3),
+            timezone_name="UTC",
+        )
+
+    def reservation_and_ticket_snapshot(self):
+        reservations = list(
+            Reservation.objects.order_by("pk").values()
+        )
+        tickets = list(Ticket.objects.order_by("pk").values())
+        return reservations, tickets
+
+    def test_event_list_and_detail_do_not_call_weather_provider(self):
+        client = self.client_for(self.student)
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("Unexpected weather request"),
+        ) as urlopen:
+            list_response = client.get(reverse("event-list"))
+            detail_response = client.get(
+                reverse("event-detail", kwargs={"pk": self.event.pk})
+            )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertEqual(detail_response.status_code, 200)
+        self.assertEqual(detail_response.data["id"], self.event.pk)
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_weather_failure_does_not_break_event_endpoints(self):
+        client = self.client_for(self.student)
+        weather_url = reverse(
+            "event-weather",
+            kwargs={"pk": self.event.pk},
+        )
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=self.now,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=HTTPError(
+                    OPEN_METEO_FORECAST_URL,
+                    503,
+                    "provider-failure-marker",
+                    hdrs=None,
+                    fp=None,
+                ),
+            ),
+        ):
+            weather_response = client.get(weather_url)
+
+        self.assertEqual(weather_response.status_code, 200)
+        self.assertEqual(
+            weather_response.data,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+
+        list_response = client.get(reverse("event-list"))
+        detail_response = client.get(
+            reverse("event-detail", kwargs={"pk": self.event.pk})
+        )
+        self.assertEqual(list_response.status_code, 200)
+        self.assertEqual(detail_response.status_code, 200)
+        self.assertEqual(detail_response.data["title"], self.event.title)
+        self.assertEqual(detail_response.data["id"], self.event.pk)
+
+    def test_weather_requests_do_not_change_reservations_or_tickets(self):
+        category = TicketCategory.objects.create(
+            event=self.event,
+            category_type=TicketCategory.CategoryType.STANDARD,
+            total_quota=5,
+        )
+        reservation = create_reservation(
+            self.student,
+            self.event.pk,
+            category.pk,
+        )
+        ticket = Ticket.objects.get(reservation=reservation)
+        before_reservations, before_tickets = (
+            self.reservation_and_ticket_snapshot()
+        )
+        self.assertEqual(len(before_reservations), 1)
+        self.assertEqual(len(before_tickets), 1)
+
+        client = self.client_for(self.student)
+        weather_url = reverse(
+            "event-weather",
+            kwargs={"pk": self.event.pk},
+        )
+        payload = self.weather_payload_for_event()
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=self.now,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                return_value=FakeOpenMeteoResponse(payload),
+            ) as urlopen,
+        ):
+            success_response = client.get(weather_url)
+        self.assertEqual(success_response.status_code, 200)
+        self.assertTrue(success_response.data["available"])
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(
+            self.reservation_and_ticket_snapshot(),
+            (before_reservations, before_tickets),
+        )
+
+        cache.clear()
+        with (
+            patch(
+                "events.weather_services.timezone.now",
+                return_value=self.now,
+            ),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=TimeoutError("provider-timeout-marker"),
+            ) as urlopen,
+        ):
+            failure_response = client.get(weather_url)
+        self.assertEqual(failure_response.status_code, 200)
+        self.assertEqual(
+            failure_response.data,
+            {"available": False, "reason": "WEATHER_UNAVAILABLE"},
+        )
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(
+            self.reservation_and_ticket_snapshot(),
+            (before_reservations, before_tickets),
+        )
+
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
