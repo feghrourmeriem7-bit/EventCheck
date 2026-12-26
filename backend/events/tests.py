@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import uuid
 from datetime import datetime, time, timedelta
 from decimal import Decimal
@@ -6,10 +8,14 @@ from unittest.mock import patch
 
 from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser
-from django.core.exceptions import FieldDoesNotExist, ValidationError
+from django.core.exceptions import (
+    FieldDoesNotExist,
+    ImproperlyConfigured,
+    ValidationError,
+)
 from django.db import IntegrityError, models, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -38,6 +44,12 @@ from .services import (
     ReservationValidationError,
     cancel_reservation,
     create_reservation,
+)
+from .ticket_services import (
+    TicketIssuanceError,
+    generate_ticket_qr_payload,
+    issue_ticket,
+    verify_ticket_qr_payload,
 )
 
 
@@ -6374,3 +6386,406 @@ class TicketAdminTests(TestCase):
             model_admin.readonly_fields,
             ("id", "public_id", "created_at", "updated_at"),
         )
+
+
+class TicketIssuanceTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="issuance-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="issuance-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.other_student = User.objects.create_user(
+            email="issuance-other-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+    def create_event(self, title="Issuance Event"):
+        event = Event(
+            organizer=self.organizer,
+            title=title,
+            location="Main Hall",
+            start_date=self.start,
+            end_date=self.end,
+            status=Event.Status.PUBLISHED,
+        )
+        event.full_clean()
+        event.save()
+        return event
+
+    def create_category(
+        self,
+        event,
+        category_type=TicketCategory.CategoryType.STANDARD,
+        total_quota=10,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def create_direct_reservation(
+        self,
+        *,
+        student=None,
+        status=Reservation.Status.CONFIRMED,
+        cancelled_at=None,
+    ):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = Reservation(
+            student=student or self.student,
+            event=event,
+            category=category,
+            status=status,
+            cancelled_at=cancelled_at,
+        )
+        reservation.full_clean()
+        reservation.save()
+        return reservation
+
+    def test_create_reservation_automatically_issues_ticket(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+
+        self.assertEqual(Ticket.objects.count(), 1)
+        ticket = Ticket.objects.get(reservation=reservation)
+        self.assertEqual(ticket.reservation_id, reservation.pk)
+        self.assertEqual(reservation.ticket, ticket)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+        self.assertIsInstance(ticket.public_id, uuid.UUID)
+        self.assertIsNotNone(ticket.created_at)
+        self.assertIsNotNone(ticket.updated_at)
+
+    def test_automatic_tickets_have_unique_public_ids(self):
+        event = self.create_event()
+        category = self.create_category(event, total_quota=2)
+
+        first = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        second = create_reservation(
+            self.other_student,
+            event.pk,
+            category.pk,
+        )
+
+        first_ticket = first.ticket
+        second_ticket = second.ticket
+        self.assertNotEqual(first_ticket.pk, second_ticket.pk)
+        self.assertNotEqual(
+            first_ticket.public_id,
+            second_ticket.public_id,
+        )
+        self.assertEqual(Ticket.objects.count(), 2)
+
+    def test_issue_ticket_is_idempotent_and_returns_existing_ticket(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        existing = reservation.ticket
+        existing_payload = generate_ticket_qr_payload(existing)
+
+        first_result = issue_ticket(reservation)
+        second_result = issue_ticket(reservation)
+
+        self.assertEqual(first_result.pk, existing.pk)
+        self.assertEqual(first_result.public_id, existing.public_id)
+        self.assertEqual(second_result.pk, existing.pk)
+        self.assertEqual(
+            generate_ticket_qr_payload(second_result),
+            existing_payload,
+        )
+        self.assertEqual(Ticket.objects.count(), 1)
+
+    def test_duplicate_active_reservation_does_not_create_extra_ticket(self):
+        event = self.create_event()
+        standard = self.create_category(
+            event,
+            TicketCategory.CategoryType.STANDARD,
+        )
+        student_category = self.create_category(
+            event,
+            TicketCategory.CategoryType.STUDENT,
+        )
+        create_reservation(self.student, event.pk, standard.pk)
+
+        with self.assertRaises(ReservationConflictError):
+            create_reservation(
+                self.student,
+                event.pk,
+                student_category.pk,
+            )
+
+        self.assertEqual(Ticket.objects.count(), 1)
+        self.assertEqual(
+            Reservation.objects.filter(
+                student=self.student,
+                event=event,
+                status=Reservation.Status.CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_manual_issue_ticket_for_confirmed_reservation(self):
+        reservation = self.create_direct_reservation()
+        self.assertFalse(
+            Ticket.objects.filter(reservation=reservation).exists()
+        )
+
+        ticket = issue_ticket(reservation)
+
+        self.assertEqual(ticket.reservation_id, reservation.pk)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertEqual(
+            Ticket.objects.filter(reservation=reservation).count(),
+            1,
+        )
+
+    def test_cancelled_reservation_does_not_receive_ticket(self):
+        reservation = self.create_direct_reservation(
+            status=Reservation.Status.CANCELLED,
+            cancelled_at=timezone.now(),
+        )
+
+        with self.assertRaises(TicketIssuanceError):
+            issue_ticket(reservation)
+
+        self.assertFalse(
+            Ticket.objects.filter(reservation=reservation).exists()
+        )
+        self.assertEqual(Ticket.objects.count(), 0)
+
+    def test_ticket_creation_failure_rolls_back_reservation_creation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with patch.object(
+            Ticket,
+            "save",
+            side_effect=RuntimeError("ticket save failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                create_reservation(
+                    self.student,
+                    event.pk,
+                    category.pk,
+                )
+
+        self.assertEqual(Reservation.objects.count(), 0)
+        self.assertEqual(Ticket.objects.count(), 0)
+
+    def test_ticket_integrity_failure_rolls_back_reservation_creation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+
+        with patch.object(
+            Ticket,
+            "save",
+            side_effect=IntegrityError("ticket integrity failure"),
+        ):
+            with self.assertRaises(IntegrityError):
+                create_reservation(
+                    self.student,
+                    event.pk,
+                    category.pk,
+                )
+
+        self.assertEqual(Reservation.objects.count(), 0)
+        self.assertEqual(Ticket.objects.count(), 0)
+
+    def test_issue_ticket_rejects_unsaved_reservation(self):
+        reservation = Reservation()
+        with self.assertRaises(TicketIssuanceError):
+            issue_ticket(reservation)
+        self.assertEqual(Ticket.objects.count(), 0)
+
+    def test_missing_signing_secret_rolls_back_reservation_creation(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        cases = (
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("none", None),
+        )
+        for label, bad_secret in cases:
+            with self.subTest(case=label):
+                with override_settings(
+                    TICKET_SIGNING_SECRET=bad_secret,
+                ):
+                    with self.assertRaises(ImproperlyConfigured):
+                        create_reservation(
+                            self.student,
+                            event.pk,
+                            category.pk,
+                        )
+                self.assertEqual(Reservation.objects.count(), 0)
+                self.assertEqual(Ticket.objects.count(), 0)
+
+
+class TicketQrSigningTests(TestCase):
+    TEST_SECRET = "phase-3k-test-signing-secret"
+    OTHER_TEST_SECRET = "phase-3k-other-test-signing-secret"
+    PUBLIC_ID = uuid.UUID("12345678-1234-4abc-8def-1234567890ab")
+
+    def make_ticket(self, public_id=None):
+        return Ticket(public_id=public_id or self.PUBLIC_ID)
+
+    def make_payload(self):
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            return generate_ticket_qr_payload(self.make_ticket())
+
+    def test_generate_payload_matches_hmac_sha256_format(self):
+        expected_signature = hmac.new(
+            self.TEST_SECRET.encode("utf-8"),
+            str(self.PUBLIC_ID).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        payload = self.make_payload()
+
+        self.assertEqual(
+            payload,
+            f"{self.PUBLIC_ID}.{expected_signature}",
+        )
+        self.assertFalse(self.TEST_SECRET in payload)
+
+    def test_signature_is_stable_for_same_uuid_and_secret(self):
+        ticket = self.make_ticket()
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            first = generate_ticket_qr_payload(ticket)
+            second = generate_ticket_qr_payload(ticket)
+            third = generate_ticket_qr_payload(
+                self.make_ticket(public_id=self.PUBLIC_ID)
+            )
+
+        self.assertEqual(first, second)
+        self.assertEqual(first, third)
+
+        with override_settings(TICKET_SIGNING_SECRET=self.OTHER_TEST_SECRET):
+            other_signature_payload = generate_ticket_qr_payload(ticket)
+        self.assertNotEqual(first, other_signature_payload)
+
+    def test_verify_accepts_valid_payload(self):
+        payload = self.make_payload()
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            self.assertTrue(verify_ticket_qr_payload(payload))
+
+    def test_verify_rejects_invalid_signature(self):
+        payload = self.make_payload()
+        public_id, signature = payload.rsplit(".", 1)
+        replacement = ("0" if signature[0] != "0" else "1") + signature[1:]
+        tampered = f"{public_id}.{replacement}"
+
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            self.assertFalse(verify_ticket_qr_payload(tampered))
+            self.assertFalse(
+                verify_ticket_qr_payload(f"{public_id}.{'0' * 64}")
+            )
+
+    def test_verify_rejects_signature_from_another_uuid(self):
+        payload = self.make_payload()
+        signature = payload.rsplit(".", 1)[1]
+        other_uuid = uuid.uuid4()
+
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            self.assertFalse(
+                verify_ticket_qr_payload(f"{other_uuid}.{signature}")
+            )
+
+    def test_verify_rejects_malformed_payloads(self):
+        payload = self.make_payload()
+        public_id, signature = payload.rsplit(".", 1)
+        malformed_cases = {
+            "none": None,
+            "non_string": 123,
+            "empty": "",
+            "missing_separator": f"{public_id}{signature}",
+            "extra_separator": f"{payload}.extra",
+            "invalid_uuid": f"not-a-uuid.{signature}",
+            "uppercase_uuid": f"{public_id.upper()}.{signature}",
+            "short_signature": f"{public_id}.{signature[:-1]}",
+            "non_hex_signature": f"{public_id}.{'g' * 64}",
+            "empty_signature": f"{public_id}.",
+            "missing_uuid": f".{signature}",
+        }
+
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            for label, malformed in malformed_cases.items():
+                with self.subTest(case=label):
+                    self.assertFalse(
+                        verify_ticket_qr_payload(malformed)
+                    )
+
+    def test_verify_uses_compare_digest(self):
+        payload = self.make_payload()
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            with patch(
+                "events.ticket_services.hmac.compare_digest",
+                wraps=hmac.compare_digest,
+            ) as compare_digest_mock:
+                self.assertTrue(verify_ticket_qr_payload(payload))
+        compare_digest_mock.assert_called_once()
+
+    def test_generate_rejects_non_ticket_and_invalid_public_id(self):
+        with override_settings(TICKET_SIGNING_SECRET=self.TEST_SECRET):
+            with self.assertRaises(TypeError):
+                generate_ticket_qr_payload("not-a-ticket")
+            with self.assertRaises(ValueError):
+                generate_ticket_qr_payload(
+                    Ticket(public_id="not-a-uuid")
+                )
+
+    def test_missing_or_empty_secret_fails_closed(self):
+        payload = self.make_payload()
+        cases = (
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("none", None),
+        )
+        for label, bad_secret in cases:
+            with self.subTest(case=label):
+                with override_settings(
+                    TICKET_SIGNING_SECRET=bad_secret,
+                ):
+                    with self.assertRaises(
+                        ImproperlyConfigured,
+                    ) as generate_context:
+                        generate_ticket_qr_payload(self.make_ticket())
+                    with self.assertRaises(
+                        ImproperlyConfigured,
+                    ) as verify_context:
+                        verify_ticket_qr_payload(payload)
+                self.assertEqual(
+                    str(generate_context.exception),
+                    "TICKET_SIGNING_SECRET must be configured.",
+                )
+                self.assertEqual(
+                    str(verify_context.exception),
+                    "TICKET_SIGNING_SECRET must be configured.",
+                )

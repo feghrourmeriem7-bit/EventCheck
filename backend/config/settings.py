@@ -44,6 +44,10 @@ else:
         "SECRET_KEY must be set in the environment when DEBUG is False."
     )
 
+# Dedicated ticket QR signing secret. Do not reuse SECRET_KEY and do not
+# provide a fallback value. Signing and verification fail closed when unset.
+TICKET_SIGNING_SECRET = os.environ.get("TICKET_SIGNING_SECRET", "").strip()
+
 ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get("ALLOWED_HOSTS", "").split(",")

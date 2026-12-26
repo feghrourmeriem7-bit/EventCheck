@@ -5,8 +5,9 @@ Lock order for reservation mutations:
     2. TicketCategory row (``select_for_update``)
     3. Reservation row (``select_for_update``, cancellation only)
 
-Creation locks the Event before the TicketCategory and counts confirmed
-reservations while holding the category lock. Cancellation locks the same
+Creation locks the Event before the TicketCategory, counts confirmed
+reservations while holding the category lock, saves the Reservation, and
+issues its Ticket in the same transaction. Cancellation locks the same
 Event and TicketCategory rows before updating its Reservation. This matches
 the event/category lifecycle lock order and serializes quota checks and
 cancellations for the same event/category.
@@ -19,6 +20,7 @@ from django.utils import timezone
 from users.models import User
 
 from .models import Event, Reservation, TicketCategory
+from .ticket_services import issue_ticket
 
 
 _ACTIVE_RESERVATION_CONSTRAINT = "uniq_active_reservation_student_event"
@@ -179,6 +181,8 @@ def create_reservation(student, event_id, category_id):
                     "event."
                 ) from exc
             raise
+
+        issue_ticket(reservation)
 
         return reservation
 
