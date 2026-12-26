@@ -2835,3 +2835,761 @@ class TicketCategoryAdminTests(TestCase):
         self.assertIn(TicketCategoryInline, model_admin.inlines)
         inline = model_admin.inlines[0]
         self.assertIs(inline.model, TicketCategory)
+
+
+class TicketCategoryAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="category-api-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="category-api-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="category-api-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.start = timezone.now() + timedelta(days=10)
+        cls.end = cls.start + timedelta(hours=3)
+
+        cls.published_own = cls.create_event(
+            cls.organizer,
+            "Published Own Event",
+            Event.Status.PUBLISHED,
+        )
+        cls.draft_own = cls.create_event(
+            cls.organizer,
+            "Draft Own Event",
+            Event.Status.DRAFT,
+        )
+        cls.cancelled_own = cls.create_event(
+            cls.organizer,
+            "Cancelled Own Event",
+            Event.Status.CANCELLED,
+        )
+        cls.completed_own = cls.create_event(
+            cls.organizer,
+            "Completed Own Event",
+            Event.Status.COMPLETED,
+        )
+        cls.published_other = cls.create_event(
+            cls.other_organizer,
+            "Published Other Event",
+            Event.Status.PUBLISHED,
+        )
+        cls.draft_other = cls.create_event(
+            cls.other_organizer,
+            "Draft Other Event",
+            Event.Status.DRAFT,
+        )
+        cls.cancelled_other = cls.create_event(
+            cls.other_organizer,
+            "Cancelled Other Event",
+            Event.Status.CANCELLED,
+        )
+
+    @classmethod
+    def create_event(cls, organizer, title, status_value):
+        event = Event(
+            organizer=organizer,
+            title=title,
+            location="Main Hall",
+            start_date=cls.start,
+            end_date=cls.end,
+            status=status_value,
+        )
+        event.full_clean()
+        event.save()
+        return event
+
+    def create_category(
+        self,
+        event,
+        category_type=TicketCategory.CategoryType.STANDARD,
+        total_quota=10,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def categories_url(self, event_or_pk):
+        pk = event_or_pk.pk if hasattr(event_or_pk, "pk") else event_or_pk
+        return reverse(
+            "ticket-category-list-create",
+            kwargs={"event_id": pk},
+        )
+
+    def category_url(self, event_or_pk, category_or_pk):
+        event_pk = (
+            event_or_pk.pk
+            if hasattr(event_or_pk, "pk")
+            else event_or_pk
+        )
+        category_pk = (
+            category_or_pk.pk
+            if hasattr(category_or_pk, "pk")
+            else category_or_pk
+        )
+        return reverse(
+            "ticket-category-detail",
+            kwargs={"event_id": event_pk, "category_id": category_pk},
+        )
+
+    def test_anonymous_user_cannot_access_ticket_category_endpoints(self):
+        event = self.published_own
+        category = self.create_category(event)
+        client = self.client_for()
+        requests = [
+            ("get", self.categories_url(event), None),
+            (
+                "post",
+                self.categories_url(event),
+                {"category_type": "STAFF", "total_quota": 5},
+            ),
+            ("get", self.category_url(event, category), None),
+            (
+                "patch",
+                self.category_url(event, category),
+                {"total_quota": 20},
+            ),
+            ("delete", self.category_url(event, category), None),
+        ]
+        for method, url, payload in requests:
+            with self.subTest(method=method, url=url):
+                if payload is None:
+                    response = getattr(client, method)(url)
+                else:
+                    response = getattr(client, method)(
+                        url,
+                        payload,
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, 401)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 10)
+
+    def test_student_can_list_categories_of_published_event(self):
+        staff = self.create_category(
+            self.published_other,
+            TicketCategory.CategoryType.STAFF,
+            total_quota=5,
+        )
+        standard = self.create_category(
+            self.published_other,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=20,
+        )
+        response = self.client_for(self.student).get(
+            self.categories_url(self.published_other)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            [staff.id, standard.id],
+        )
+        self.assertEqual(
+            [item["category_type"] for item in response.data],
+            ["STAFF", "STANDARD"],
+        )
+
+    def test_student_can_retrieve_category_of_published_event(self):
+        category = self.create_category(
+            self.published_own,
+            TicketCategory.CategoryType.STUDENT,
+            total_quota=15,
+        )
+        response = self.client_for(self.student).get(
+            self.category_url(self.published_own, category)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], category.id)
+        self.assertEqual(response.data["event"], self.published_own.id)
+        self.assertEqual(response.data["category_type"], "STUDENT")
+        self.assertEqual(response.data["total_quota"], 15)
+        self.assertEqual(
+            set(response.data.keys()),
+            {
+                "id",
+                "event",
+                "category_type",
+                "total_quota",
+                "created_at",
+                "updated_at",
+            },
+        )
+
+    def test_student_cannot_access_categories_of_unpublished_events(self):
+        client = self.client_for(self.student)
+        unpublished_events = (
+            self.draft_own,
+            self.cancelled_own,
+            self.completed_own,
+            self.draft_other,
+            self.cancelled_other,
+        )
+        for event in unpublished_events:
+            category = self.create_category(event)
+            with self.subTest(event=event.title):
+                list_response = client.get(self.categories_url(event))
+                self.assertEqual(list_response.status_code, 404)
+
+                detail_response = client.get(
+                    self.category_url(event, category)
+                )
+                self.assertEqual(detail_response.status_code, 404)
+
+    def test_student_cannot_create_category(self):
+        initial_count = TicketCategory.objects.count()
+        response = self.client_for(self.student).post(
+            self.categories_url(self.published_own),
+            {"category_type": "STANDARD", "total_quota": 10},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        self.assertEqual(TicketCategory.objects.count(), initial_count)
+
+    def test_student_cannot_update_category(self):
+        category = self.create_category(self.published_own, total_quota=10)
+        response = self.client_for(self.student).patch(
+            self.category_url(self.published_own, category),
+            {"total_quota": 99},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 10)
+
+    def test_student_cannot_delete_category(self):
+        category = self.create_category(self.published_own, total_quota=10)
+        response = self.client_for(self.student).delete(
+            self.category_url(self.published_own, category)
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+
+    def test_organizer_can_list_categories_of_own_events(self):
+        client = self.client_for(self.organizer)
+        category_standard = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        category_student = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STUDENT,
+            total_quota=5,
+        )
+        cancelled_category = self.create_category(self.cancelled_own)
+        for event, expected_ids in (
+            (self.draft_own, [category_standard.id, category_student.id]),
+            (self.cancelled_own, [cancelled_category.id]),
+        ):
+            with self.subTest(event=event.title):
+                response = client.get(self.categories_url(event))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    [item["id"] for item in response.data],
+                    expected_ids,
+                )
+
+    def test_organizer_can_list_published_event_from_another_organizer(self):
+        category = self.create_category(self.published_other)
+        response = self.client_for(self.organizer).get(
+            self.categories_url(self.published_other)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            [category.id],
+        )
+
+    def test_organizer_can_create_category_for_own_event(self):
+        response = self.client_for(self.organizer).post(
+            self.categories_url(self.draft_own),
+            {"category_type": "STANDARD", "total_quota": 100},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["event"], self.draft_own.id)
+        self.assertEqual(response.data["category_type"], "STANDARD")
+        self.assertEqual(response.data["total_quota"], 100)
+        category = TicketCategory.objects.get(pk=response.data["id"])
+        self.assertEqual(category.event, self.draft_own)
+        self.assertEqual(category.category_type, "STANDARD")
+        self.assertEqual(category.total_quota, 100)
+
+    def test_organizer_can_retrieve_own_draft_category(self):
+        category = self.create_category(self.draft_own)
+        response = self.client_for(self.organizer).get(
+            self.category_url(self.draft_own, category)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], category.id)
+        self.assertEqual(response.data["event"], self.draft_own.id)
+
+    def test_organizer_can_partially_update_own_category(self):
+        category = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        original_created_at = category.created_at
+        response = self.client_for(self.organizer).patch(
+            self.category_url(self.draft_own, category),
+            {"total_quota": 25},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["category_type"], "STANDARD")
+        self.assertEqual(response.data["total_quota"], 25)
+        category.refresh_from_db()
+        self.assertEqual(category.category_type, "STANDARD")
+        self.assertEqual(category.total_quota, 25)
+        self.assertEqual(category.event, self.draft_own)
+        self.assertEqual(category.created_at, original_created_at)
+
+    def test_organizer_can_update_category_type_and_quota(self):
+        category = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        response = self.client_for(self.organizer).patch(
+            self.category_url(self.draft_own, category),
+            {"category_type": "STAFF", "total_quota": 50},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["event"], self.draft_own.id)
+        self.assertEqual(response.data["category_type"], "STAFF")
+        self.assertEqual(response.data["total_quota"], 50)
+        category.refresh_from_db()
+        self.assertEqual(category.category_type, "STAFF")
+        self.assertEqual(category.total_quota, 50)
+        self.assertEqual(category.event, self.draft_own)
+
+    def test_organizer_can_delete_own_category(self):
+        category = self.create_category(self.draft_own)
+        response = self.client_for(self.organizer).delete(
+            self.category_url(self.draft_own, category)
+        )
+        self.assertEqual(response.status_code, 204)
+        self.assertIsNone(response.data)
+        self.assertEqual(response.content, b"")
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+
+    def test_organizer_cannot_access_another_organizers_unpublished_event(self):
+        category = self.create_category(
+            self.draft_other,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        client = self.client_for(self.organizer)
+        self.assertEqual(
+            client.get(self.categories_url(self.draft_other)).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(
+                self.category_url(self.draft_other, category)
+            ).status_code,
+            404,
+        )
+        create_response = client.post(
+            self.categories_url(self.draft_other),
+            {"category_type": "STAFF", "total_quota": 5},
+            format="json",
+        )
+        self.assertEqual(create_response.status_code, 404)
+        update_response = client.patch(
+            self.category_url(self.draft_other, category),
+            {"total_quota": 99},
+            format="json",
+        )
+        self.assertEqual(update_response.status_code, 404)
+        delete_response = client.delete(
+            self.category_url(self.draft_other, category)
+        )
+        self.assertEqual(delete_response.status_code, 404)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 10)
+        self.assertEqual(TicketCategory.objects.filter(event=self.draft_other).count(), 1)
+
+    def test_organizer_cannot_manage_another_organizers_published_event(self):
+        category = self.create_category(self.published_other)
+        client = self.client_for(self.organizer)
+        create_response = client.post(
+            self.categories_url(self.published_other),
+            {"category_type": "STAFF", "total_quota": 5},
+            format="json",
+        )
+        self.assertEqual(create_response.status_code, 404)
+        update_response = client.patch(
+            self.category_url(self.published_other, category),
+            {"total_quota": 99},
+            format="json",
+        )
+        self.assertEqual(update_response.status_code, 404)
+        delete_response = client.delete(
+            self.category_url(self.published_other, category)
+        )
+        self.assertEqual(delete_response.status_code, 404)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 10)
+        self.assertEqual(TicketCategory.objects.filter(event=self.published_other).count(), 1)
+
+    def test_nonexistent_event_returns_404(self):
+        event_pk = 999999
+        category_pk = 999999
+        client = self.client_for(self.organizer)
+        requests = [
+            ("get", self.categories_url(event_pk), None),
+            (
+                "post",
+                self.categories_url(event_pk),
+                {"category_type": "STANDARD", "total_quota": 10},
+            ),
+            ("get", self.category_url(event_pk, category_pk), None),
+            (
+                "patch",
+                self.category_url(event_pk, category_pk),
+                {"total_quota": 20},
+            ),
+            ("delete", self.category_url(event_pk, category_pk), None),
+        ]
+        for method, url, payload in requests:
+            with self.subTest(method=method, url=url):
+                if payload is None:
+                    response = getattr(client, method)(url)
+                else:
+                    response = getattr(client, method)(
+                        url,
+                        payload,
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, 404)
+
+    def test_nonexistent_category_returns_404(self):
+        client = self.client_for(self.organizer)
+        requests = [
+            ("get", self.category_url(self.draft_own, 999999), None),
+            (
+                "patch",
+                self.category_url(self.draft_own, 999999),
+                {"total_quota": 20},
+            ),
+            ("delete", self.category_url(self.draft_own, 999999), None),
+        ]
+        for method, url, payload in requests:
+            with self.subTest(method=method):
+                if payload is None:
+                    response = getattr(client, method)(url)
+                else:
+                    response = getattr(client, method)(
+                        url,
+                        payload,
+                        format="json",
+                    )
+                self.assertEqual(response.status_code, 404)
+
+    def test_category_from_another_event_returns_404(self):
+        category = self.create_category(self.draft_own)
+        client = self.client_for(self.organizer)
+        url = self.category_url(self.published_own, category)
+        self.assertEqual(client.get(url).status_code, 404)
+        self.assertEqual(
+            client.patch(url, {"total_quota": 50}, format="json").status_code,
+            404,
+        )
+        self.assertEqual(client.delete(url).status_code, 404)
+        category.refresh_from_db()
+        self.assertEqual(category.event, self.draft_own)
+        self.assertEqual(category.total_quota, 10)
+
+    def test_create_rejects_invalid_category_type(self):
+        response = self.client_for(self.organizer).post(
+            self.categories_url(self.draft_own),
+            {"category_type": "INVALID", "total_quota": 10},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("category_type", response.data)
+        self.assertEqual(
+            TicketCategory.objects.filter(event=self.draft_own).count(),
+            0,
+        )
+
+    def test_create_rejects_zero_and_negative_quota(self):
+        client = self.client_for(self.organizer)
+        for quota in (0, -1):
+            with self.subTest(quota=quota):
+                response = client.post(
+                    self.categories_url(self.draft_own),
+                    {"category_type": "STANDARD", "total_quota": quota},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("total_quota", response.data)
+        self.assertEqual(
+            TicketCategory.objects.filter(event=self.draft_own).count(),
+            0,
+        )
+
+    def test_create_rejects_missing_required_fields(self):
+        client = self.client_for(self.organizer)
+        cases = [
+            ("category_type", {"total_quota": 10}),
+            ("total_quota", {"category_type": "STANDARD"}),
+        ]
+        for missing_field, payload in cases:
+            with self.subTest(missing_field=missing_field):
+                response = client.post(
+                    self.categories_url(self.draft_own),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(missing_field, response.data)
+        self.assertEqual(
+            TicketCategory.objects.filter(event=self.draft_own).count(),
+            0,
+        )
+
+    def test_create_rejects_duplicate_category_type(self):
+        self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        response = self.client_for(self.organizer).post(
+            self.categories_url(self.draft_own),
+            {"category_type": "STANDARD", "total_quota": 20},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("category_type", response.data)
+        self.assertEqual(
+            response.data["category_type"],
+            ["A ticket category of this type already exists for this event."],
+        )
+        self.assertEqual(
+            TicketCategory.objects.filter(event=self.draft_own).count(),
+            1,
+        )
+
+    def test_update_rejects_duplicate_category_type(self):
+        standard = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+        )
+        self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STUDENT,
+        )
+        response = self.client_for(self.organizer).patch(
+            self.category_url(self.draft_own, standard),
+            {"category_type": "STUDENT"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("category_type", response.data)
+        standard.refresh_from_db()
+        self.assertEqual(standard.category_type, "STANDARD")
+
+    def test_update_rejects_invalid_values(self):
+        category = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        client = self.client_for(self.organizer)
+        cases = [
+            ("category_type", {"category_type": "INVALID"}),
+            ("total_quota", {"total_quota": 0}),
+            ("total_quota", {"total_quota": -5}),
+        ]
+        for field_name, payload in cases:
+            with self.subTest(field=field_name, payload=payload):
+                response = client.patch(
+                    self.category_url(self.draft_own, category),
+                    payload,
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field_name, response.data)
+                category.refresh_from_db()
+                self.assertEqual(category.category_type, "STANDARD")
+                self.assertEqual(category.total_quota, 10)
+
+    def test_different_category_types_allowed_for_same_event(self):
+        client = self.client_for(self.organizer)
+        created_ids = []
+        for category_type in ("STANDARD", "STUDENT", "STAFF"):
+            with self.subTest(category_type=category_type):
+                response = client.post(
+                    self.categories_url(self.draft_own),
+                    {"category_type": category_type, "total_quota": 10},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 201, response.data)
+                created_ids.append(response.data["id"])
+        self.assertEqual(len(set(created_ids)), 3)
+        self.assertEqual(
+            TicketCategory.objects.filter(event=self.draft_own).count(),
+            3,
+        )
+
+    def test_same_category_type_allowed_for_different_events(self):
+        client = self.client_for(self.organizer)
+        first_response = client.post(
+            self.categories_url(self.published_own),
+            {"category_type": "STANDARD", "total_quota": 10},
+            format="json",
+        )
+        second_response = client.post(
+            self.categories_url(self.draft_own),
+            {"category_type": "STANDARD", "total_quota": 20},
+            format="json",
+        )
+        self.assertEqual(first_response.status_code, 201, first_response.data)
+        self.assertEqual(second_response.status_code, 201, second_response.data)
+        self.assertNotEqual(
+            first_response.data["event"],
+            second_response.data["event"],
+        )
+
+    def test_protected_fields_rejected_on_create(self):
+        invalid_payload = {
+            "category_type": "STANDARD",
+            "total_quota": 10,
+            "id": 999999,
+            "event": self.published_other.id,
+            "created_at": "2000-01-01T00:00:00Z",
+            "updated_at": "2000-01-01T00:00:00Z",
+        }
+        response = self.client_for(self.organizer).post(
+            self.categories_url(self.draft_own),
+            invalid_payload,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        for field_name in ("id", "event", "created_at", "updated_at"):
+            with self.subTest(field=field_name):
+                self.assertIn(field_name, response.data)
+                self.assertEqual(
+                    response.data[field_name],
+                    ["This field is read-only."],
+                )
+        self.assertEqual(
+            TicketCategory.objects.filter(event=self.draft_own).count(),
+            0,
+        )
+
+    def test_protected_fields_rejected_even_with_missing_required_fields(self):
+        response = self.client_for(self.organizer).post(
+            self.categories_url(self.draft_own),
+            {"event": self.published_other.id},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("event", response.data)
+        self.assertEqual(
+            response.data["event"],
+            ["This field is read-only."],
+        )
+
+    def test_protected_fields_rejected_on_update(self):
+        category = self.create_category(
+            self.draft_own,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        original_created_at = category.created_at
+        original_updated_at = category.updated_at
+        payload = {
+            "category_type": "STAFF",
+            "total_quota": 50,
+            "id": 999999,
+            "event": self.published_other.id,
+            "created_at": "2000-01-01T00:00:00Z",
+            "updated_at": "2000-01-01T00:00:00Z",
+        }
+        response = self.client_for(self.organizer).patch(
+            self.category_url(self.draft_own, category),
+            payload,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        for field_name in ("id", "event", "created_at", "updated_at"):
+            with self.subTest(field=field_name):
+                self.assertIn(field_name, response.data)
+                self.assertEqual(
+                    response.data[field_name],
+                    ["This field is read-only."],
+                )
+        category.refresh_from_db()
+        self.assertEqual(category.id, category.pk)
+        self.assertEqual(category.event, self.draft_own)
+        self.assertEqual(category.category_type, "STANDARD")
+        self.assertEqual(category.total_quota, 10)
+        self.assertEqual(category.created_at, original_created_at)
+        self.assertEqual(category.updated_at, original_updated_at)
+
+    def test_event_id_cannot_be_changed_through_update_data(self):
+        category = self.create_category(self.draft_own)
+        response = self.client_for(self.organizer).patch(
+            self.category_url(self.draft_own, category),
+            {"event": self.published_other.id, "total_quota": 20},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("event", response.data)
+        category.refresh_from_db()
+        self.assertEqual(category.event, self.draft_own)
+        self.assertEqual(category.total_quota, 10)
+
+    def test_list_returns_empty_list_when_event_has_no_categories(self):
+        response = self.client_for(self.student).get(
+            self.categories_url(self.published_own)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+    def test_category_response_has_no_price_or_remaining_quota_fields(self):
+        category = self.create_category(self.published_own)
+        response = self.client_for(self.student).get(
+            self.category_url(self.published_own, category)
+        )
+        self.assertEqual(response.status_code, 200)
+        for forbidden_field in (
+            "price",
+            "payment",
+            "remaining_quantity",
+            "remaining_quota",
+        ):
+            with self.subTest(field=forbidden_field):
+                self.assertNotIn(forbidden_field, response.data)

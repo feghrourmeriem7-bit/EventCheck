@@ -13,11 +13,14 @@ from rest_framework.response import Response
 
 from users.models import User
 
-from .models import Event
+from .models import Event, TicketCategory
 from .serializers import (
     EventCreateSerializer,
     EventSerializer,
     EventUpdateSerializer,
+    TicketCategoryCreateSerializer,
+    TicketCategorySerializer,
+    TicketCategoryUpdateSerializer,
 )
 
 
@@ -299,3 +302,93 @@ def event_delete(request, pk):
         event.delete()
 
     return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def _require_organizer_for_categories(user):
+    if user.role != User.Role.ORGANIZER:
+        raise PermissionDenied(
+            "Only ORGANIZER users can manage ticket categories."
+        )
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def ticket_category_list_create(request, event_id):
+    """List visible event categories or create one as the owning organizer."""
+    if request.method == "GET":
+        event = get_object_or_404(
+            _visible_events_for(request.user),
+            pk=event_id,
+        )
+        categories = event.ticket_categories.order_by("category_type", "id")
+        return Response(
+            TicketCategorySerializer(categories, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+    _require_organizer_for_categories(request.user)
+    with transaction.atomic():
+        event = get_object_or_404(
+            Event.objects.select_for_update(),
+            pk=event_id,
+            organizer=request.user,
+        )
+        serializer = TicketCategoryCreateSerializer(
+            data=request.data,
+            context={"event": event, "request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        category = serializer.save()
+        return Response(
+            TicketCategorySerializer(category).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def ticket_category_detail(request, event_id, category_id):
+    """Retrieve, update, or delete an event's ticket category."""
+    if request.method == "GET":
+        event = get_object_or_404(
+            _visible_events_for(request.user),
+            pk=event_id,
+        )
+        category = get_object_or_404(
+            TicketCategory,
+            pk=category_id,
+            event=event,
+        )
+        return Response(
+            TicketCategorySerializer(category).data,
+            status=status.HTTP_200_OK,
+        )
+
+    _require_organizer_for_categories(request.user)
+    with transaction.atomic():
+        event = get_object_or_404(
+            Event.objects.select_for_update(),
+            pk=event_id,
+            organizer=request.user,
+        )
+        category = get_object_or_404(
+            TicketCategory.objects.select_for_update(),
+            pk=category_id,
+            event=event,
+        )
+        if request.method == "DELETE":
+            category.delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        serializer = TicketCategoryUpdateSerializer(
+            category,
+            data=request.data,
+            partial=True,
+            context={"event": event, "request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+        return Response(
+            TicketCategorySerializer(updated).data,
+            status=status.HTTP_200_OK,
+        )
