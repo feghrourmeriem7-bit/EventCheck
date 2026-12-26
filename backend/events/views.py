@@ -23,6 +23,7 @@ from .serializers import (
     TicketCategoryCreateSerializer,
     TicketCategorySerializer,
     TicketCategoryUpdateSerializer,
+    TicketScanSerializer,
 )
 from .services import (
     ReservationConflictError,
@@ -32,6 +33,10 @@ from .services import (
     ReservationValidationError,
     cancel_reservation,
     create_reservation,
+)
+from .ticket_services import (
+    TicketScanPermissionError,
+    scan_ticket,
 )
 
 
@@ -492,5 +497,35 @@ def reservation_cancel(request, reservation_id):
         return _reservation_error_response(exc)
     return Response(
         ReservationSerializer(reservation).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+def _require_organizer_for_tickets(user):
+    if (
+        getattr(user, "role", None) != User.Role.ORGANIZER
+        or not getattr(user, "is_active", False)
+    ):
+        raise PermissionDenied(
+            "Only active ORGANIZER users can scan tickets."
+        )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def ticket_scan(request):
+    """Scan a signed QR ticket for the authenticated ORGANIZER."""
+    _require_organizer_for_tickets(request.user)
+    serializer = TicketScanSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        result = scan_ticket(
+            request.user,
+            serializer.validated_data["qr_payload"],
+        )
+    except TicketScanPermissionError as exc:
+        raise PermissionDenied(str(exc)) from exc
+    return Response(
+        {"result": result},
         status=status.HTTP_200_OK,
     )

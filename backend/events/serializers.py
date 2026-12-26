@@ -408,3 +408,30 @@ class ReservationCreateSerializer(serializers.Serializer):
         if not TicketCategory.objects.filter(pk=value).exists():
             raise serializers.ValidationError("Selected category does not exist.")
         return value
+
+
+class TicketScanSerializer(serializers.Serializer):
+    """Validate a ticket QR scan request containing one signed payload."""
+
+    qr_payload = serializers.CharField(
+        write_only=True,
+        trim_whitespace=False,
+        allow_blank=False,
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            if "qr_payload" not in data:
+                raise serializers.ValidationError(
+                    {"qr_payload": ["This field is required."]}
+                )
+            qr_payload = data["qr_payload"]
+            if not isinstance(qr_payload, str):
+                raise serializers.ValidationError(
+                    {"qr_payload": ["Not a valid string."]}
+                )
+            if not qr_payload.strip():
+                raise serializers.ValidationError(
+                    {"qr_payload": ["This field may not be blank."]}
+                )
+        return super().to_internal_value(data)

@@ -47,8 +47,11 @@ from .services import (
 )
 from .ticket_services import (
     TicketIssuanceError,
+    TicketScanPermissionError,
+    TicketScanResult,
     generate_ticket_qr_payload,
     issue_ticket,
+    scan_ticket,
     verify_ticket_qr_payload,
 )
 
@@ -6788,4 +6791,555 @@ class TicketQrSigningTests(TestCase):
                 self.assertEqual(
                     str(verify_context.exception),
                     "TICKET_SIGNING_SECRET must be configured.",
+                )
+
+
+class TicketScanTestsBase(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="scan-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.other_organizer = User.objects.create_user(
+            email="scan-other-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.inactive_organizer = User.objects.create_user(
+            email="scan-inactive-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+            is_active=False,
+        )
+        cls.student = User.objects.create_user(
+            email="scan-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        start = timezone.now() + timedelta(days=10)
+        event = Event(
+            organizer=cls.organizer,
+            title="Secure QR Scan Event",
+            location="Main Hall",
+            start_date=start,
+            end_date=start + timedelta(hours=3),
+            status=Event.Status.PUBLISHED,
+        )
+        event.full_clean()
+        event.save()
+        cls.event_id = event.pk
+
+        category = TicketCategory(
+            event=event,
+            category_type=TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        category.full_clean()
+        category.save()
+        cls.category_id = category.pk
+
+        reservation = create_reservation(
+            cls.student,
+            event.pk,
+            category.pk,
+        )
+        cls.reservation_id = reservation.pk
+        ticket = reservation.ticket
+        cls.ticket_id = ticket.pk
+        cls.payload = generate_ticket_qr_payload(ticket)
+
+    def get_ticket(self):
+        return Ticket.objects.get(pk=self.ticket_id)
+
+    def get_reservation(self):
+        return Reservation.objects.get(pk=self.reservation_id)
+
+    def get_event(self):
+        return Event.objects.get(pk=self.event_id)
+
+    def cancel_ticket(self):
+        ticket = self.get_ticket()
+        ticket.status = Ticket.Status.CANCELLED
+        ticket.used_at = None
+        ticket.full_clean()
+        ticket.save()
+
+    def cancel_event(self):
+        event = self.get_event()
+        event.status = Event.Status.CANCELLED
+        event.full_clean()
+        event.save()
+
+    def tamper_signature(self, payload):
+        public_id, signature = payload.rsplit(".", 1)
+        replacement = ("0" if signature[0] != "0" else "1") + signature[1:]
+        return f"{public_id}.{replacement}"
+
+
+class TicketScanServiceTests(TicketScanTestsBase):
+    def assert_ticket_untouched(self):
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+
+    def test_scan_ticket_accepts_valid_ticket(self):
+        before = timezone.now()
+        result = scan_ticket(self.organizer, self.payload)
+        after = timezone.now()
+
+        self.assertEqual(result, TicketScanResult.ACCEPTED)
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertIsNotNone(ticket.used_at)
+        self.assertGreaterEqual(ticket.used_at, before)
+        self.assertLessEqual(ticket.used_at, after)
+
+        reservation = self.get_reservation()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+
+    def test_scan_ticket_repeated_scan_preserves_used_at(self):
+        first_result = scan_ticket(self.organizer, self.payload)
+        self.assertEqual(first_result, TicketScanResult.ACCEPTED)
+        original_used_at = self.get_ticket().used_at
+
+        later = original_used_at + timedelta(minutes=5)
+        with patch(
+            "events.ticket_services.timezone.now",
+            return_value=later,
+        ) as now_mock:
+            second_result = scan_ticket(self.organizer, self.payload)
+
+        self.assertEqual(second_result, TicketScanResult.ALREADY_USED)
+        now_mock.assert_not_called()
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertEqual(ticket.used_at, original_used_at)
+        self.assertEqual(Ticket.objects.count(), 1)
+
+    def test_scan_ticket_cancelled_ticket_returns_cancelled(self):
+        self.cancel_ticket()
+
+        result = scan_ticket(self.organizer, self.payload)
+
+        self.assertEqual(result, TicketScanResult.CANCELLED)
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+
+    def test_scan_ticket_cancelled_reservation_with_valid_ticket(self):
+        cancel_reservation(self.student, self.reservation_id)
+        self.assertEqual(
+            self.get_reservation().status,
+            Reservation.Status.CANCELLED,
+        )
+        self.assert_ticket_untouched()
+
+        result = scan_ticket(self.organizer, self.payload)
+
+        self.assertEqual(result, TicketScanResult.CANCELLED)
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_cancelled_event_with_valid_ticket(self):
+        self.cancel_event()
+        self.assert_ticket_untouched()
+
+        result = scan_ticket(self.organizer, self.payload)
+
+        self.assertEqual(result, TicketScanResult.CANCELLED)
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_invalid_signature_returns_invalid(self):
+        result = scan_ticket(
+            self.organizer,
+            self.tamper_signature(self.payload),
+        )
+
+        self.assertEqual(result, TicketScanResult.INVALID)
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_malformed_payloads_return_invalid(self):
+        ticket = self.get_ticket()
+        public_id = str(ticket.public_id)
+        _, signature = self.payload.rsplit(".", 1)
+        malformed_payloads = {
+            "plain_text": "not-a-qr-payload",
+            "non_string": 123,
+            "none": None,
+            "empty": "",
+            "whitespace_only": "   ",
+            "missing_separator": f"{public_id}{signature}",
+            "extra_separator": f"{self.payload}.extra",
+            "invalid_uuid": f"not-a-uuid.{signature}",
+            "uppercase_uuid": f"{public_id.upper()}.{signature}",
+            "short_signature": f"{public_id}.{signature[:-1]}",
+            "non_hex_signature": f"{public_id}.{'g' * 64}",
+        }
+        for label, payload in malformed_payloads.items():
+            with self.subTest(case=label):
+                self.assertEqual(
+                    scan_ticket(self.organizer, payload),
+                    TicketScanResult.INVALID,
+                )
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_nonexistent_ticket_returns_invalid(self):
+        missing_public_id = uuid.uuid4()
+        self.assertFalse(
+            Ticket.objects.filter(public_id=missing_public_id).exists()
+        )
+        missing_payload = generate_ticket_qr_payload(
+            Ticket(public_id=missing_public_id)
+        )
+
+        result = scan_ticket(self.organizer, missing_payload)
+
+        self.assertEqual(result, TicketScanResult.INVALID)
+        self.assert_ticket_untouched()
+        self.assertEqual(Ticket.objects.count(), 1)
+
+    def test_scan_ticket_another_organizers_ticket_returns_invalid(self):
+        result = scan_ticket(self.other_organizer, self.payload)
+
+        self.assertEqual(result, TicketScanResult.INVALID)
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_rejects_unauthorized_actors(self):
+        actors = {
+            "student": self.student,
+            "inactive_organizer": self.inactive_organizer,
+            "anonymous": AnonymousUser(),
+            "unsaved_organizer": User(
+                email="unsaved-scan-organizer@example.com",
+                role=User.Role.ORGANIZER,
+            ),
+            "none": None,
+        }
+        for label, actor in actors.items():
+            with self.subTest(actor=label):
+                with self.assertRaises(TicketScanPermissionError):
+                    scan_ticket(actor, self.payload)
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_missing_or_invalid_secret_fails_closed(self):
+        cases = (
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("none", None),
+        )
+        for label, bad_secret in cases:
+            with self.subTest(case=label):
+                with override_settings(
+                    TICKET_SIGNING_SECRET=bad_secret,
+                ):
+                    with self.assertRaises(
+                        ImproperlyConfigured,
+                    ) as context:
+                        scan_ticket(self.organizer, self.payload)
+                message = str(context.exception)
+                self.assertEqual(
+                    message,
+                    "TICKET_SIGNING_SECRET must be configured.",
+                )
+                self.assertNotIn(self.payload, message)
+                self.assertNotIn(
+                    "test-only-ticket-signing-secret",
+                    message,
+                )
+        self.assert_ticket_untouched()
+
+    def test_scan_ticket_unexpected_save_failure_rolls_back(self):
+        cases = (
+            ("runtime_error", RuntimeError, RuntimeError("save failed")),
+            (
+                "integrity_error",
+                IntegrityError,
+                IntegrityError("save failed"),
+            ),
+        )
+        for label, error_type, error in cases:
+            with self.subTest(case=label):
+                with patch.object(
+                    Ticket,
+                    "save",
+                    side_effect=error,
+                ):
+                    with self.assertRaises(error_type):
+                        scan_ticket(self.organizer, self.payload)
+                self.assert_ticket_untouched()
+
+
+class TicketScanAPITests(TicketScanTestsBase):
+    def scan_url(self):
+        return reverse("ticket-scan")
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def post_scan(self, client, payload):
+        return client.post(
+            self.scan_url(),
+            {"qr_payload": payload},
+            format="json",
+        )
+
+    def assert_ticket_untouched(self):
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+
+    def test_organizer_can_scan_valid_ticket(self):
+        response = self.post_scan(
+            self.client_for(self.organizer),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, {"result": "ACCEPTED"})
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertIsNotNone(ticket.used_at)
+        self.assertEqual(
+            self.get_reservation().status,
+            Reservation.Status.CONFIRMED,
+        )
+
+    def test_second_scan_returns_already_used_and_preserves_timestamp(self):
+        client = self.client_for(self.organizer)
+        first_response = self.post_scan(client, self.payload)
+        self.assertEqual(first_response.status_code, 200)
+        original_used_at = self.get_ticket().used_at
+
+        second_response = self.post_scan(client, self.payload)
+
+        self.assertEqual(second_response.status_code, 200)
+        self.assertEqual(
+            second_response.data,
+            {"result": "ALREADY_USED"},
+        )
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertEqual(ticket.used_at, original_used_at)
+
+    def test_cancelled_ticket_returns_cancelled(self):
+        self.cancel_ticket()
+
+        response = self.post_scan(
+            self.client_for(self.organizer),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"result": "CANCELLED"})
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+
+    def test_cancelled_reservation_returns_cancelled(self):
+        cancel_reservation(self.student, self.reservation_id)
+
+        response = self.post_scan(
+            self.client_for(self.organizer),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"result": "CANCELLED"})
+        self.assert_ticket_untouched()
+
+    def test_cancelled_event_returns_cancelled(self):
+        self.cancel_event()
+
+        response = self.post_scan(
+            self.client_for(self.organizer),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"result": "CANCELLED"})
+        self.assert_ticket_untouched()
+
+    def test_invalid_signature_returns_invalid(self):
+        response = self.post_scan(
+            self.client_for(self.organizer),
+            self.tamper_signature(self.payload),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"result": "INVALID"})
+        self.assert_ticket_untouched()
+
+    def test_malformed_non_empty_payloads_return_invalid(self):
+        ticket = self.get_ticket()
+        public_id = str(ticket.public_id)
+        _, signature = self.payload.rsplit(".", 1)
+        malformed_payloads = (
+            "not-a-qr-payload",
+            public_id,
+            f"{public_id}.short",
+            f"{public_id}.{'g' * 64}",
+            f"{self.payload}.extra",
+            f"not-a-uuid.{signature}",
+        )
+        client = self.client_for(self.organizer)
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload):
+                response = self.post_scan(client, payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, {"result": "INVALID"})
+        self.assert_ticket_untouched()
+
+    def test_nonexistent_ticket_returns_invalid(self):
+        missing_payload = generate_ticket_qr_payload(
+            Ticket(public_id=uuid.uuid4())
+        )
+
+        response = self.post_scan(
+            self.client_for(self.organizer),
+            missing_payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"result": "INVALID"})
+        self.assert_ticket_untouched()
+
+    def test_another_organizers_ticket_returns_invalid(self):
+        response = self.post_scan(
+            self.client_for(self.other_organizer),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"result": "INVALID"})
+        self.assert_ticket_untouched()
+
+    def test_anonymous_request_returns_401(self):
+        response = self.post_scan(
+            self.client_for(),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assert_ticket_untouched()
+
+    def test_student_request_returns_403(self):
+        response = self.post_scan(
+            self.client_for(self.student),
+            self.payload,
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        self.assert_ticket_untouched()
+
+    def test_missing_qr_payload_returns_400(self):
+        response = self.client_for(self.organizer).post(
+            self.scan_url(),
+            {},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("qr_payload", response.data)
+        self.assert_ticket_untouched()
+
+    def test_empty_or_whitespace_qr_payload_returns_400(self):
+        client = self.client_for(self.organizer)
+        for payload in ("", "   ", "\t\n"):
+            with self.subTest(payload=repr(payload)):
+                response = self.post_scan(client, payload)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("qr_payload", response.data)
+        self.assert_ticket_untouched()
+
+    def test_non_string_qr_payloads_return_400(self):
+        client = self.client_for(self.organizer)
+        invalid_values = (
+            None,
+            123,
+            1.5,
+            True,
+            False,
+            [self.payload],
+            {"payload": self.payload},
+        )
+        for value in invalid_values:
+            with self.subTest(value=repr(value)):
+                response = self.post_scan(client, value)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("qr_payload", response.data)
+        self.assert_ticket_untouched()
+
+    def test_malformed_json_returns_400(self):
+        response = self.client_for(self.organizer).post(
+            self.scan_url(),
+            data="{bad",
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assert_ticket_untouched()
+
+    def test_non_object_json_body_returns_400(self):
+        response = self.client_for(self.organizer).post(
+            self.scan_url(),
+            [],
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assert_ticket_untouched()
+
+    def test_get_request_returns_405(self):
+        response = self.client_for(self.organizer).get(self.scan_url())
+
+        self.assertEqual(response.status_code, 405)
+        self.assert_ticket_untouched()
+
+    def test_scan_responses_do_not_leak_sensitive_data(self):
+        ticket = self.get_ticket()
+        client = self.client_for(self.organizer)
+        marker_payload = "malformed-secret-marker-payload"
+        responses = [
+            self.post_scan(self.client_for(), self.payload),
+            self.post_scan(self.client_for(self.student), self.payload),
+            self.client_for(self.organizer).post(
+                self.scan_url(),
+                {},
+                format="json",
+            ),
+            self.post_scan(client, marker_payload),
+            self.post_scan(client, self.payload),
+            self.post_scan(client, self.payload),
+        ]
+        self.assertEqual(
+            [response.status_code for response in responses],
+            [401, 403, 400, 200, 200, 200],
+        )
+        self.assertEqual(responses[3].data, {"result": "INVALID"})
+        self.assertEqual(responses[4].data, {"result": "ACCEPTED"})
+        self.assertEqual(responses[5].data, {"result": "ALREADY_USED"})
+
+        sensitive_values = (
+            str(ticket.public_id),
+            self.payload,
+            marker_payload,
+            "test-only-ticket-signing-secret",
+            "Secure QR Scan Event",
+            "scan-student@example.com",
+        )
+        for index, response in enumerate(responses):
+            content = response.content.decode("utf-8")
+            for value in sensitive_values:
+                with self.subTest(response=index, value=value):
+                    self.assertNotIn(value, content)
+            if response.status_code == 200:
+                self.assertEqual(
+                    set(response.data.keys()),
+                    {"result"},
                 )

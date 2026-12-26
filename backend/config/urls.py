@@ -22,6 +22,7 @@ from events.views import (
     reservation_cancel,
     reservation_detail,
     reservation_list,
+    ticket_scan,
 )
 
 urlpatterns = [
@@ -43,5 +44,10 @@ urlpatterns = [
         'api/reservations/<int:reservation_id>/cancel/',
         reservation_cancel,
         name='reservation-cancel',
+    ),
+    path(
+        'api/tickets/scan/',
+        ticket_scan,
+        name='ticket-scan',
     ),
 ]
