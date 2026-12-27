@@ -8,7 +8,8 @@ from django.core.exceptions import (
 from django.db import IntegrityError, transaction
 from rest_framework import serializers
 
-from .models import Event, Reservation, TicketCategory
+from .models import Event, Reservation, Ticket, TicketCategory
+from .ticket_services import get_presentable_ticket_qr_payload
 
 
 _EDITABLE_EVENT_FIELDS = (
@@ -383,6 +384,31 @@ class ReservationSerializer(serializers.ModelSerializer):
             "cancelled_at",
         )
         read_only_fields = fields
+
+
+class ReservationTicketSerializer(serializers.ModelSerializer):
+    """Read-only ticket representation with a safe, conditional QR payload."""
+
+    reservation_id = serializers.IntegerField(read_only=True)
+    qr_payload = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Ticket
+        fields = (
+            "reservation_id",
+            "public_id",
+            "status",
+            "created_at",
+            "used_at",
+            "qr_payload",
+        )
+        read_only_fields = fields
+
+    def get_qr_payload(self, ticket):
+        reservation = (self.context or {}).get("reservation")
+        if reservation is None:
+            return None
+        return get_presentable_ticket_qr_payload(ticket, reservation)
 
 
 class ReservationCreateSerializer(serializers.Serializer):

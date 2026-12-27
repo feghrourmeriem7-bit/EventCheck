@@ -17,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
@@ -7365,6 +7366,424 @@ class TicketScanAPITests(TicketScanTestsBase):
                     set(response.data.keys()),
                     {"result"},
                 )
+
+
+class ReservationTicketAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.organizer = User.objects.create_user(
+            email="ticket-api-organizer@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ORGANIZER,
+        )
+        cls.student = User.objects.create_user(
+            email="ticket-api-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.other_student = User.objects.create_user(
+            email="ticket-api-other-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+        cls.inactive_student = User.objects.create_user(
+            email="ticket-api-inactive-student@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+            is_active=False,
+        )
+        start = timezone.now() + timedelta(days=10)
+        event = Event(
+            organizer=cls.organizer,
+            title="Ticket Retrieval Event",
+            location="Main Hall",
+            start_date=start,
+            end_date=start + timedelta(hours=3),
+            status=Event.Status.PUBLISHED,
+        )
+        event.full_clean()
+        event.save()
+        cls.event_id = event.pk
+
+        category = TicketCategory(
+            event=event,
+            category_type=TicketCategory.CategoryType.STANDARD,
+            total_quota=10,
+        )
+        category.full_clean()
+        category.save()
+        cls.category_id = category.pk
+
+        reservation = create_reservation(
+            cls.student,
+            event.pk,
+            category.pk,
+        )
+        cls.reservation_id = reservation.pk
+        cls.ticket_id = reservation.ticket.pk
+
+        other_reservation = create_reservation(
+            cls.other_student,
+            event.pk,
+            category.pk,
+        )
+        cls.other_reservation_id = other_reservation.pk
+        cls.other_ticket_id = other_reservation.ticket.pk
+
+    def client_for(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def ticket_url(self, reservation_or_pk):
+        pk = (
+            reservation_or_pk.pk
+            if hasattr(reservation_or_pk, "pk")
+            else reservation_or_pk
+        )
+        return reverse(
+            "reservation-ticket",
+            kwargs={"reservation_id": pk},
+        )
+
+    def get_ticket(self):
+        return Ticket.objects.get(pk=self.ticket_id)
+
+    def get_reservation(self):
+        return Reservation.objects.get(pk=self.reservation_id)
+
+    def get_other_ticket(self):
+        return Ticket.objects.get(pk=self.other_ticket_id)
+
+    def test_anonymous_request_returns_401(self):
+        response = self.client_for().get(self.ticket_url(self.reservation_id))
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(Ticket.objects.count(), 2)
+
+    def test_organizer_request_returns_403(self):
+        response = self.client_for(self.organizer).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        self.assertEqual(Ticket.objects.count(), 2)
+
+    def test_inactive_student_returns_403(self):
+        response = self.client_for(self.inactive_student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("detail", response.data)
+        self.assertEqual(Ticket.objects.count(), 2)
+
+    def test_student_can_retrieve_own_valid_ticket(self):
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            set(response.data.keys()),
+            {
+                "reservation_id",
+                "public_id",
+                "status",
+                "created_at",
+                "used_at",
+                "qr_payload",
+            },
+        )
+        ticket = self.get_ticket()
+        self.assertEqual(response.data["reservation_id"], self.reservation_id)
+        self.assertEqual(response.data["public_id"], str(ticket.public_id))
+        self.assertEqual(response.data["status"], Ticket.Status.VALID)
+        self.assertIsNotNone(response.data["created_at"])
+        self.assertIsNone(response.data["used_at"])
+        self.assertIsNotNone(response.data["qr_payload"])
+
+    def test_returned_qr_payload_verifies_with_existing_verifier(self):
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        ticket = self.get_ticket()
+        self.assertEqual(
+            response.data["qr_payload"],
+            generate_ticket_qr_payload(ticket),
+        )
+        self.assertTrue(verify_ticket_qr_payload(response.data["qr_payload"]))
+
+    def test_returned_payload_is_compatible_with_existing_scanner(self):
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+
+        scan_response = self.client_for(self.organizer).post(
+            reverse("ticket-scan"),
+            {"qr_payload": response.data["qr_payload"]},
+            format="json",
+        )
+
+        self.assertEqual(scan_response.status_code, 200)
+        self.assertEqual(scan_response.data, {"result": "ACCEPTED"})
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertIsNotNone(ticket.used_at)
+
+    def test_student_cannot_retrieve_another_students_ticket(self):
+        other_ticket = self.get_other_ticket()
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.other_reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 404)
+        content = response.content.decode("utf-8")
+        self.assertNotIn(str(other_ticket.public_id), content)
+        self.assertNotIn(
+            generate_ticket_qr_payload(other_ticket),
+            content,
+        )
+
+    def test_nonexistent_reservation_returns_privacy_safe_404(self):
+        client = self.client_for(self.student)
+        nonexistent_response = client.get(self.ticket_url(999999))
+        other_response = client.get(self.ticket_url(self.other_reservation_id))
+
+        self.assertEqual(nonexistent_response.status_code, 404)
+        self.assertEqual(other_response.status_code, 404)
+        self.assertEqual(nonexistent_response.data, other_response.data)
+        self.assertEqual(
+            nonexistent_response.data,
+            {"detail": "Reservation not found."},
+        )
+
+    def test_missing_ticket_is_handled_safely(self):
+        Ticket.objects.filter(pk=self.ticket_id).delete()
+        before_count = Ticket.objects.count()
+
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.data, {"detail": "Ticket not found."})
+        self.assertTrue(
+            Reservation.objects.filter(pk=self.reservation_id).exists()
+        )
+        self.assertEqual(Ticket.objects.count(), before_count)
+        self.assertFalse(
+            Ticket.objects.filter(reservation_id=self.reservation_id).exists()
+        )
+
+    def test_used_ticket_remains_used_and_is_retrievable(self):
+        ticket = self.get_ticket()
+        payload = generate_ticket_qr_payload(ticket)
+        scan_result = scan_ticket(self.organizer, payload)
+        self.assertEqual(scan_result, TicketScanResult.ACCEPTED)
+        ticket.refresh_from_db()
+        original_used_at = ticket.used_at
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        before_count = Ticket.objects.count()
+
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Ticket.Status.USED)
+        self.assertEqual(response.data["public_id"], str(ticket.public_id))
+        self.assertEqual(response.data["qr_payload"], payload)
+        self.assertEqual(
+            datetime.fromisoformat(
+                response.data["used_at"].replace("Z", "+00:00")
+            ),
+            original_used_at,
+        )
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertEqual(ticket.used_at, original_used_at)
+        self.assertEqual(Ticket.objects.count(), before_count)
+
+    def test_cancelled_ticket_does_not_return_usable_qr_payload(self):
+        ticket = self.get_ticket()
+        ticket.status = Ticket.Status.CANCELLED
+        ticket.used_at = None
+        ticket.full_clean()
+        ticket.save()
+        would_be_payload = generate_ticket_qr_payload(ticket)
+        before_count = Ticket.objects.count()
+
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Ticket.Status.CANCELLED)
+        self.assertIsNone(response.data["qr_payload"])
+        self.assertNotIn(
+            would_be_payload,
+            response.content.decode("utf-8"),
+        )
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(Ticket.objects.count(), before_count)
+
+    def test_cancelled_reservation_does_not_return_usable_qr_payload(self):
+        cancel_reservation(self.student, self.reservation_id)
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        would_be_payload = generate_ticket_qr_payload(ticket)
+        before_count = Ticket.objects.count()
+
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Ticket.Status.VALID)
+        self.assertIsNone(response.data["qr_payload"])
+        self.assertNotIn(
+            would_be_payload,
+            response.content.decode("utf-8"),
+        )
+        reservation = self.get_reservation()
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(reservation.cancelled_at)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(Ticket.objects.count(), before_count)
+
+    def test_cancelled_event_does_not_return_usable_qr_payload(self):
+        event = Event.objects.get(pk=self.event_id)
+        event.status = Event.Status.CANCELLED
+        event.full_clean()
+        event.save()
+        ticket = self.get_ticket()
+        would_be_payload = generate_ticket_qr_payload(ticket)
+
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Ticket.Status.VALID)
+        self.assertIsNone(response.data["qr_payload"])
+        self.assertNotIn(
+            would_be_payload,
+            response.content.decode("utf-8"),
+        )
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+
+    def test_retrieval_does_not_create_ticket_or_modify_state(self):
+        ticket_before = self.get_ticket()
+        reservation_before = self.get_reservation()
+        ticket_count_before = Ticket.objects.count()
+        ticket_snapshot = (
+            ticket_before.public_id,
+            ticket_before.status,
+            ticket_before.created_at,
+            ticket_before.updated_at,
+            ticket_before.used_at,
+        )
+        reservation_snapshot = (
+            reservation_before.status,
+            reservation_before.updated_at,
+            reservation_before.cancelled_at,
+        )
+
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(Ticket.objects.count(), ticket_count_before)
+        ticket_after = self.get_ticket()
+        reservation_after = self.get_reservation()
+        self.assertEqual(
+            (
+                ticket_after.public_id,
+                ticket_after.status,
+                ticket_after.created_at,
+                ticket_after.updated_at,
+                ticket_after.used_at,
+            ),
+            ticket_snapshot,
+        )
+        self.assertEqual(
+            (
+                reservation_after.status,
+                reservation_after.updated_at,
+                reservation_after.cancelled_at,
+            ),
+            reservation_snapshot,
+        )
+
+    def test_non_get_methods_return_405(self):
+        ticket = self.get_ticket()
+        before_count = Ticket.objects.count()
+        client = self.client_for(self.student)
+        url = self.ticket_url(self.reservation_id)
+
+        responses = [
+            client.post(url, {}, format="json"),
+            client.put(url, {}, format="json"),
+            client.patch(url, {}, format="json"),
+            client.delete(url),
+        ]
+
+        for response in responses:
+            self.assertEqual(response.status_code, 405)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(Ticket.objects.count(), before_count)
+
+    def test_response_does_not_leak_sensitive_or_internal_data(self):
+        response = self.client_for(self.student).get(
+            self.ticket_url(self.reservation_id)
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            set(response.data.keys()),
+            {
+                "reservation_id",
+                "public_id",
+                "status",
+                "created_at",
+                "used_at",
+                "qr_payload",
+            },
+        )
+        content = response.content.decode("utf-8")
+        forbidden_values = (
+            settings.TICKET_SIGNING_SECRET,
+            settings.SECRET_KEY,
+            self.student.email,
+            self.other_student.email,
+            self.organizer.email,
+        )
+        for value in forbidden_values:
+            if value:
+                self.assertNotIn(value, content)
+        for forbidden_field in (
+            "id",
+            "updated_at",
+            "student",
+            "event",
+            "category",
+        ):
+            self.assertNotIn(forbidden_field, response.data)
 
 
 FIXED_NOW = datetime(2026, 12, 26, 10, 0, tzinfo=datetime_timezone.utc)

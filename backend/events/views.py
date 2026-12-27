@@ -20,6 +20,7 @@ from .serializers import (
     EventUpdateSerializer,
     ReservationCreateSerializer,
     ReservationSerializer,
+    ReservationTicketSerializer,
     TicketCategoryCreateSerializer,
     TicketCategorySerializer,
     TicketCategoryUpdateSerializer,
@@ -33,6 +34,7 @@ from .services import (
     ReservationValidationError,
     cancel_reservation,
     create_reservation,
+    get_reservation_ticket,
 )
 from .ticket_services import (
     TicketScanPermissionError,
@@ -496,6 +498,25 @@ def reservation_detail(request, reservation_id):
         ReservationSerializer(reservation).data,
         status=status.HTTP_200_OK,
     )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def reservation_ticket(request, reservation_id):
+    """Retrieve one of the authenticated student's tickets and QR payload."""
+    _require_student(request.user)
+    try:
+        reservation, ticket = get_reservation_ticket(
+            request.user,
+            reservation_id,
+        )
+    except ReservationServiceError as exc:
+        return _reservation_error_response(exc)
+    serializer = ReservationTicketSerializer(
+        ticket,
+        context={"reservation": reservation},
+    )
+    return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 @api_view(["POST"])

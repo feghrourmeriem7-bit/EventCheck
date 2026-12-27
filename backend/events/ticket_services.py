@@ -101,6 +101,21 @@ def generate_ticket_qr_payload(ticket):
     return f"{public_id}{_PAYLOAD_SEPARATOR}{signature}"
 
 
+def get_presentable_ticket_qr_payload(ticket, reservation):
+    """Return a signed QR payload only while it may still be presented.
+
+    Used tickets remain retrievable for display, but cancelled tickets,
+    cancelled reservations, and cancelled events never expose a payload.
+    """
+    if ticket.status not in (Ticket.Status.VALID, Ticket.Status.USED):
+        return None
+    if reservation.status != Reservation.Status.CONFIRMED:
+        return None
+    if reservation.event.status == Event.Status.CANCELLED:
+        return None
+    return generate_ticket_qr_payload(ticket)
+
+
 def verify_ticket_qr_payload(payload):
     """Verify payload structure, UUID, and HMAC-SHA256 signature safely."""
     secret = _get_signing_secret()

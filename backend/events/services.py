@@ -19,7 +19,7 @@ from django.utils import timezone
 
 from users.models import User
 
-from .models import Event, Reservation, TicketCategory
+from .models import Event, Reservation, Ticket, TicketCategory
 from .ticket_services import issue_ticket
 
 
@@ -36,6 +36,10 @@ class ReservationPermissionError(ReservationServiceError):
 
 class ReservationNotFoundError(ReservationServiceError):
     """Raised when the referenced event, category, or reservation is missing."""
+
+
+class TicketNotFoundError(ReservationNotFoundError):
+    """Raised when a reservation has no associated ticket."""
 
 
 class ReservationValidationError(ReservationServiceError):
@@ -131,6 +135,24 @@ def _confirmed_reservation_count(category):
         category=category,
         status=Reservation.Status.CONFIRMED,
     ).count()
+
+
+def get_reservation_ticket(student, reservation_id):
+    """Return a reservation and its ticket for the owning student."""
+    _require_active_student(student)
+
+    try:
+        reservation = Reservation.objects.select_related("event").get(
+            pk=reservation_id,
+            student=student,
+        )
+    except Reservation.DoesNotExist as exc:
+        raise ReservationNotFoundError("Reservation not found.") from exc
+
+    ticket = Ticket.objects.filter(reservation=reservation).first()
+    if ticket is None:
+        raise TicketNotFoundError("Ticket not found.")
+    return reservation, ticket
 
 
 def create_reservation(student, event_id, category_id):
