@@ -32,6 +32,7 @@ from .services import (
     ReservationPermissionError,
     ReservationServiceError,
     ReservationValidationError,
+    cancel_event_reservations_and_tickets,
     cancel_reservation,
     create_reservation,
     get_reservation_ticket,
@@ -197,6 +198,8 @@ def _transition_event_status(
 
         event.status = target_status
         event.save(update_fields=["status", "updated_at"])
+        if target_status == Event.Status.CANCELLED:
+            cancel_event_reservations_and_tickets(event)
         return Response(
             EventSerializer(event).data,
             status=status.HTTP_200_OK,

@@ -9,6 +9,7 @@ from django.db import IntegrityError, transaction
 from rest_framework import serializers
 
 from .models import Event, Reservation, Ticket, TicketCategory
+from .services import confirmed_reservation_count
 from .ticket_services import get_presentable_ticket_qr_payload
 
 
@@ -323,6 +324,20 @@ class TicketCategoryUpdateSerializer(serializers.ModelSerializer):
         for field, value in attrs.items():
             setattr(candidate, field, value)
         _validate_ticket_category_model(candidate)
+        new_total_quota = attrs.get(
+            "total_quota",
+            self.instance.total_quota,
+        )
+        confirmed_count = confirmed_reservation_count(self.instance)
+        if new_total_quota < confirmed_count:
+            raise serializers.ValidationError(
+                {
+                    "total_quota": [
+                        "Total quota cannot be lower than the number of "
+                        "confirmed reservations."
+                    ]
+                }
+            )
         return attrs
 
     def update(self, instance, validated_data):

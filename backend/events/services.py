@@ -1,16 +1,21 @@
-"""Business logic for student event reservations.
+"""Business logic for student event reservations and cancellation cascades.
 
-Lock order for reservation mutations:
+Lock order for reservation and cancellation mutations:
     1. Event row (``select_for_update``)
-    2. TicketCategory row (``select_for_update``)
-    3. Reservation row (``select_for_update``, cancellation only)
+    2. TicketCategory row(s) (``select_for_update``, ordered by pk)
+    3. Reservation row(s) (``select_for_update``, ordered by category and pk)
+    4. Ticket row(s) (``select_for_update``, ordered by reservation and pk)
 
-Creation locks the Event before the TicketCategory, counts confirmed
-reservations while holding the category lock, saves the Reservation, and
-issues its Ticket in the same transaction. Cancellation locks the same
-Event and TicketCategory rows before updating its Reservation. This matches
-the event/category lifecycle lock order and serializes quota checks and
-cancellations for the same event/category.
+Creation locks Event -> TicketCategory before counting quota, saving the
+Reservation, and issuing its Ticket. Reservation cancellation locks Event ->
+TicketCategory -> Reservation -> Ticket before updating the reservation and
+invalidating a VALID ticket. Event cancellation locks Event first, then all
+categories and confirmed reservations for the event in deterministic order,
+and finally locks their tickets. Ticket scanning follows the same
+Event -> TicketCategory -> Reservation -> Ticket order. Category updates lock
+Event -> TicketCategory before counting confirmed reservations. This shared
+ordering serializes quota, cancellation, event lifecycle, and scan operations
+for the same event/category.
 """
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -130,11 +135,69 @@ def _is_active_reservation_conflict(exc):
     )
 
 
-def _confirmed_reservation_count(category):
+def confirmed_reservation_count(category):
     return Reservation.objects.filter(
         category=category,
         status=Reservation.Status.CONFIRMED,
     ).count()
+
+
+def _cancel_valid_ticket(ticket):
+    if ticket.status != Ticket.Status.VALID:
+        return ticket
+    ticket.status = Ticket.Status.CANCELLED
+    ticket.used_at = None
+    ticket.full_clean()
+    ticket.save(update_fields=["status", "used_at", "updated_at"])
+    return ticket
+
+
+def cancel_event_reservations_and_tickets(event):
+    """Cancel confirmed reservations and invalidate valid tickets for an event.
+
+    The caller must hold the Event row lock inside the surrounding
+    cancellation transaction. Categories, reservations, and tickets are
+    locked in the shared Event -> TicketCategory -> Reservation -> Ticket
+    order before any cascade updates occur.
+    """
+    list(
+        TicketCategory.objects.select_for_update()
+        .filter(event=event)
+        .order_by("pk")
+    )
+
+    reservations = list(
+        Reservation.objects.select_for_update()
+        .filter(
+            event=event,
+            status=Reservation.Status.CONFIRMED,
+        )
+        .order_by("category_id", "pk")
+    )
+    if not reservations:
+        return reservations
+
+    tickets = list(
+        Ticket.objects.select_for_update()
+        .filter(
+            reservation_id__in=[reservation.pk for reservation in reservations]
+        )
+        .order_by("reservation_id", "pk")
+    )
+
+    cancelled_at = timezone.now()
+    for reservation in reservations:
+        reservation.status = Reservation.Status.CANCELLED
+        reservation.cancelled_at = cancelled_at
+        _validate_reservation(reservation)
+        reservation.save(
+            update_fields=["status", "cancelled_at", "updated_at"]
+        )
+
+    for ticket in tickets:
+        _cancel_valid_ticket(ticket)
+
+    return reservations
 
 
 def get_reservation_ticket(student, reservation_id):
@@ -179,7 +242,7 @@ def create_reservation(student, event_id, category_id):
                 "The student already has an active reservation for this event."
             )
 
-        if _confirmed_reservation_count(category) >= category.total_quota:
+        if confirmed_reservation_count(category) >= category.total_quota:
             raise ReservationConflictError(
                 "This ticket category has no remaining quota."
             )
@@ -250,8 +313,16 @@ def cancel_reservation(student, reservation_id):
                 "Only CONFIRMED reservations can be cancelled."
             )
 
+        ticket = (
+            Ticket.objects.select_for_update()
+            .filter(reservation=reservation)
+            .first()
+        )
+
         reservation.status = Reservation.Status.CANCELLED
         reservation.cancelled_at = timezone.now()
         _validate_reservation(reservation)
         reservation.save()
+        if ticket is not None:
+            _cancel_valid_ticket(ticket)
         return reservation

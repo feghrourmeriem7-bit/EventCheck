@@ -2185,6 +2185,28 @@ class EventStatusLifecycleAPITests(TestCase):
         data.update(overrides)
         return data
 
+    def create_category(
+        self,
+        event,
+        total_quota=10,
+        category_type=TicketCategory.CategoryType.STANDARD,
+    ):
+        category = TicketCategory(
+            event=event,
+            category_type=category_type,
+            total_quota=total_quota,
+        )
+        category.full_clean()
+        category.save()
+        return category
+
+    def create_student(self, suffix):
+        return User.objects.create_user(
+            email=f"lifecycle-{suffix}@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+
     def test_owner_can_publish_draft_event(self):
         event = self.create_event(Event.Status.DRAFT)
         response = self.client_for(self.organizer).post(
@@ -2215,6 +2237,350 @@ class EventStatusLifecycleAPITests(TestCase):
         self.assertEqual(response.data["status"], Event.Status.CANCELLED)
         event.refresh_from_db()
         self.assertEqual(event.status, Event.Status.CANCELLED)
+
+    def test_cancelling_published_event_cascades_to_reservations_and_tickets(
+        self,
+    ):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        second_student = self.create_student("cancel-cascade-second")
+        first = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        second = create_reservation(
+            second_student,
+            event.pk,
+            category.pk,
+        )
+        fixed_now = timezone.now()
+
+        with patch(
+            "events.services.timezone.now",
+            return_value=fixed_now,
+        ):
+            response = self.client_for(self.organizer).post(
+                self.lifecycle_url(event, "cancel")
+            )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], Event.Status.CANCELLED)
+        event.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.CANCELLED)
+        for reservation in (first, second):
+            reservation.refresh_from_db()
+            self.assertEqual(
+                reservation.status,
+                Reservation.Status.CANCELLED,
+            )
+            self.assertEqual(reservation.cancelled_at, fixed_now)
+            ticket = Ticket.objects.get(reservation=reservation)
+            self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+            self.assertIsNone(ticket.used_at)
+        self.assertEqual(
+            Reservation.objects.filter(event=event).count(),
+            2,
+        )
+        self.assertEqual(
+            Ticket.objects.filter(reservation__event=event).count(),
+            2,
+        )
+
+    def test_event_cancellation_cascades_across_categories(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        standard = self.create_category(event, total_quota=5)
+        student_category = self.create_category(
+            event,
+            total_quota=5,
+            category_type=TicketCategory.CategoryType.STUDENT,
+        )
+        second_student = self.create_student("cancel-multi-category")
+        reservations = (
+            create_reservation(self.student, event.pk, standard.pk),
+            create_reservation(
+                second_student,
+                event.pk,
+                student_category.pk,
+            ),
+        )
+
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        for reservation in reservations:
+            reservation.refresh_from_db()
+            self.assertEqual(
+                reservation.status,
+                Reservation.Status.CANCELLED,
+            )
+            self.assertIsNotNone(reservation.cancelled_at)
+            ticket = Ticket.objects.get(reservation=reservation)
+            self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+            self.assertIsNone(ticket.used_at)
+
+    def test_event_cancellation_does_not_affect_other_events(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        other_event = self.create_event(
+            Event.Status.PUBLISHED,
+            title="Unaffected Event",
+        )
+        category = self.create_category(event)
+        other_category = self.create_category(other_event)
+        create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        other_reservation = create_reservation(
+            self.student,
+            other_event.pk,
+            other_category.pk,
+        )
+        other_ticket = Ticket.objects.get(reservation=other_reservation)
+
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        other_event.refresh_from_db()
+        other_reservation.refresh_from_db()
+        other_ticket.refresh_from_db()
+        self.assertEqual(other_event.status, Event.Status.PUBLISHED)
+        self.assertEqual(
+            other_reservation.status,
+            Reservation.Status.CONFIRMED,
+        )
+        self.assertIsNone(other_reservation.cancelled_at)
+        self.assertEqual(other_ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(other_ticket.used_at)
+
+    def test_event_cancellation_preserves_used_tickets_and_timestamps(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        second_student = self.create_student("cancel-used-ticket")
+        valid_reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        used_reservation = create_reservation(
+            second_student,
+            event.pk,
+            category.pk,
+        )
+        used_ticket = used_reservation.ticket
+        result = scan_ticket(
+            self.organizer,
+            generate_ticket_qr_payload(used_ticket),
+        )
+        self.assertEqual(result, TicketScanResult.ACCEPTED)
+        used_ticket.refresh_from_db()
+        original_used_at = used_ticket.used_at
+        original_updated_at = used_ticket.updated_at
+        self.assertEqual(used_ticket.status, Ticket.Status.USED)
+        self.assertIsNotNone(original_used_at)
+
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        used_reservation.refresh_from_db()
+        self.assertEqual(
+            used_reservation.status,
+            Reservation.Status.CANCELLED,
+        )
+        self.assertIsNotNone(used_reservation.cancelled_at)
+        used_ticket.refresh_from_db()
+        self.assertEqual(used_ticket.status, Ticket.Status.USED)
+        self.assertEqual(used_ticket.used_at, original_used_at)
+        self.assertEqual(used_ticket.updated_at, original_updated_at)
+        valid_ticket = Ticket.objects.get(reservation=valid_reservation)
+        self.assertEqual(valid_ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(valid_ticket.used_at)
+
+    def test_event_cancellation_preserves_previously_cancelled_reservation(
+        self,
+    ):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        cancel_reservation(self.student, reservation.pk)
+        reservation.refresh_from_db()
+        ticket = Ticket.objects.get(reservation=reservation)
+        original_cancelled_at = reservation.cancelled_at
+        original_reservation_updated_at = reservation.updated_at
+        original_ticket_updated_at = ticket.updated_at
+        self.assertEqual(
+            reservation.status,
+            Reservation.Status.CANCELLED,
+        )
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(
+            reservation.status,
+            Reservation.Status.CANCELLED,
+        )
+        self.assertEqual(
+            reservation.cancelled_at,
+            original_cancelled_at,
+        )
+        self.assertEqual(
+            reservation.updated_at,
+            original_reservation_updated_at,
+        )
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(ticket.updated_at, original_ticket_updated_at)
+
+    def test_event_cancellation_preserves_already_cancelled_ticket(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        ticket = reservation.ticket
+        ticket.status = Ticket.Status.CANCELLED
+        ticket.used_at = None
+        ticket.full_clean()
+        ticket.save()
+        ticket.refresh_from_db()
+        original_ticket_updated_at = ticket.updated_at
+
+        response = self.client_for(self.organizer).post(
+            self.lifecycle_url(event, "cancel")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(
+            reservation.status,
+            Reservation.Status.CANCELLED,
+        )
+        self.assertIsNotNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(ticket.updated_at, original_ticket_updated_at)
+
+    def test_event_cancellation_failure_rolls_back_all_changes(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        ticket = reservation.ticket
+
+        with patch.object(
+            Ticket,
+            "save",
+            side_effect=RuntimeError("ticket update failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client_for(self.organizer).post(
+                    self.lifecycle_url(event, "cancel")
+                )
+
+        event.refresh_from_db()
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.PUBLISHED)
+        self.assertEqual(
+            reservation.status,
+            Reservation.Status.CONFIRMED,
+        )
+        self.assertIsNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+
+    def test_unauthorized_event_cancellation_does_not_cascade(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        ticket = reservation.ticket
+        cases = (
+            (self.student, 403),
+            (self.other_organizer, 404),
+        )
+        for actor, expected_status in cases:
+            with self.subTest(actor=actor.email):
+                response = self.client_for(actor).post(
+                    self.lifecycle_url(event, "cancel")
+                )
+                self.assertEqual(response.status_code, expected_status)
+                event.refresh_from_db()
+                reservation.refresh_from_db()
+                ticket.refresh_from_db()
+                self.assertEqual(event.status, Event.Status.PUBLISHED)
+                self.assertEqual(
+                    reservation.status,
+                    Reservation.Status.CONFIRMED,
+                )
+                self.assertIsNone(reservation.cancelled_at)
+                self.assertEqual(ticket.status, Ticket.Status.VALID)
+                self.assertIsNone(ticket.used_at)
+
+    def test_repeated_event_cancellation_preserves_cascade_state(self):
+        event = self.create_event(Event.Status.PUBLISHED)
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        client = self.client_for(self.organizer)
+        first_response = client.post(self.lifecycle_url(event, "cancel"))
+        self.assertEqual(first_response.status_code, 200, first_response.data)
+        reservation.refresh_from_db()
+        ticket = Ticket.objects.get(reservation=reservation)
+        original_cancelled_at = reservation.cancelled_at
+        original_ticket_updated_at = ticket.updated_at
+
+        second_response = client.post(self.lifecycle_url(event, "cancel"))
+
+        self.assertEqual(second_response.status_code, 400)
+        self.assertEqual(
+            second_response.data["detail"],
+            "Event is already CANCELLED.",
+        )
+        event.refresh_from_db()
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(event.status, Event.Status.CANCELLED)
+        self.assertEqual(
+            reservation.status,
+            Reservation.Status.CANCELLED,
+        )
+        self.assertEqual(
+            reservation.cancelled_at,
+            original_cancelled_at,
+        )
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(ticket.updated_at, original_ticket_updated_at)
 
     def test_owner_can_complete_published_event(self):
         event = self.create_event(Event.Status.PUBLISHED)
@@ -2979,6 +3345,28 @@ class TicketCategoryAPITests(TestCase):
         category.save()
         return category
 
+    def create_student(self, suffix):
+        return User.objects.create_user(
+            email=f"category-api-{suffix}@example.com",
+            password="StrongPassword123!",
+            role=User.Role.STUDENT,
+        )
+
+    def create_confirmed_reservations(self, event, category, count):
+        reservations = []
+        for index in range(count):
+            student = (
+                self.student
+                if index == 0
+                else self.create_student(
+                    f"{self._testMethodName}-{index}"
+                )
+            )
+            reservations.append(
+                create_reservation(student, event.pk, category.pk)
+            )
+        return reservations
+
     def client_for(self, user=None):
         client = APIClient()
         if user is not None:
@@ -3649,6 +4037,168 @@ class TicketCategoryAPITests(TestCase):
         ):
             with self.subTest(field=forbidden_field):
                 self.assertNotIn(forbidden_field, response.data)
+
+    def test_update_rejects_quota_below_confirmed_reservations(self):
+        event = self.create_event(
+            self.organizer,
+            "Quota Reduction Reject Event",
+            Event.Status.PUBLISHED,
+        )
+        category = self.create_category(event, total_quota=10)
+        self.create_confirmed_reservations(event, category, 2)
+
+        response = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 1},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["total_quota"],
+            [
+                "Total quota cannot be lower than the number of confirmed "
+                "reservations."
+            ],
+        )
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 10)
+
+    def test_update_accepts_quota_equal_to_confirmed_reservations(self):
+        event = self.create_event(
+            self.organizer,
+            "Quota Reduction Equal Event",
+            Event.Status.PUBLISHED,
+        )
+        category = self.create_category(event, total_quota=10)
+        self.create_confirmed_reservations(event, category, 2)
+
+        response = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 2},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["total_quota"], 2)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 2)
+
+    def test_update_accepts_quota_above_confirmed_reservations(self):
+        event = self.create_event(
+            self.organizer,
+            "Quota Reduction Above Event",
+            Event.Status.PUBLISHED,
+        )
+        category = self.create_category(event, total_quota=10)
+        self.create_confirmed_reservations(event, category, 2)
+
+        response = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 3},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["total_quota"], 3)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 3)
+
+    def test_cancelled_reservations_do_not_count_toward_quota_floor(self):
+        event = self.create_event(
+            self.organizer,
+            "Quota Reduction Cancelled Event",
+            Event.Status.PUBLISHED,
+        )
+        category = self.create_category(event, total_quota=10)
+        reservations = self.create_confirmed_reservations(
+            event,
+            category,
+            2,
+        )
+        cancel_reservation(
+            reservations[0].student,
+            reservations[0].pk,
+        )
+
+        response = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 1},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["total_quota"], 1)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 1)
+        reservations[0].refresh_from_db()
+        self.assertEqual(
+            reservations[0].status,
+            Reservation.Status.CANCELLED,
+        )
+
+    def test_used_tickets_on_confirmed_reservations_count_toward_quota_floor(
+        self,
+    ):
+        event = self.create_event(
+            self.organizer,
+            "Quota Reduction Used Ticket Event",
+            Event.Status.PUBLISHED,
+        )
+        category = self.create_category(event, total_quota=10)
+        reservations = self.create_confirmed_reservations(
+            event,
+            category,
+            2,
+        )
+        ticket = reservations[0].ticket
+        result = scan_ticket(
+            self.organizer,
+            generate_ticket_qr_payload(ticket),
+        )
+        self.assertEqual(result, TicketScanResult.ACCEPTED)
+        ticket.refresh_from_db()
+        reservations[0].refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertEqual(
+            reservations[0].status,
+            Reservation.Status.CONFIRMED,
+        )
+
+        rejected = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 1},
+            format="json",
+        )
+        accepted = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 2},
+            format="json",
+        )
+
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("total_quota", rejected.data)
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertEqual(accepted.data["total_quota"], 2)
+
+    def test_other_organizer_cannot_reduce_quota_below_confirmed_count(self):
+        event = self.create_event(
+            self.other_organizer,
+            "Quota Reduction Other Event",
+            Event.Status.PUBLISHED,
+        )
+        category = self.create_category(event, total_quota=10)
+        self.create_confirmed_reservations(event, category, 2)
+
+        response = self.client_for(self.organizer).patch(
+            self.category_url(event, category),
+            {"total_quota": 1},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404)
+        category.refresh_from_db()
+        self.assertEqual(category.total_quota, 10)
 
 
 class ReservationModelTests(TestCase):
@@ -4675,6 +5225,14 @@ class ReservationServiceTests(TestCase):
         self.assertNotEqual(first.pk, second.pk)
         self.assertEqual(first.status, Reservation.Status.CANCELLED)
         self.assertEqual(second.status, Reservation.Status.CONFIRMED)
+        first_ticket = Ticket.objects.get(reservation=first)
+        second_ticket = Ticket.objects.get(reservation=second)
+        self.assertEqual(first_ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(first_ticket.used_at)
+        self.assertEqual(second_ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(second_ticket.used_at)
+        self.assertNotEqual(first_ticket.pk, second_ticket.pk)
+        self.assertEqual(Ticket.objects.count(), 2)
         self.assertEqual(
             Reservation.objects.filter(
                 student=self.student,
@@ -4798,6 +5356,83 @@ class ReservationServiceTests(TestCase):
         self.assertEqual(stored.event, event)
         self.assertEqual(stored.category, category)
 
+    def test_owner_cancel_invalidates_valid_ticket_without_deleting_records(
+        self,
+    ):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        ticket = Ticket.objects.get(reservation=reservation)
+        ticket_id = ticket.pk
+
+        cancel_reservation(self.student, reservation.pk)
+
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+        self.assertTrue(Ticket.objects.filter(pk=ticket_id).exists())
+        self.assertEqual(Ticket.objects.count(), 1)
+        self.assertEqual(Reservation.objects.count(), 1)
+
+    def test_cancel_reservation_preserves_used_ticket_and_timestamp(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        ticket = Ticket.objects.get(reservation=reservation)
+        result = scan_ticket(
+            self.organizer,
+            generate_ticket_qr_payload(ticket),
+        )
+        self.assertEqual(result, TicketScanResult.ACCEPTED)
+        ticket.refresh_from_db()
+        original_used_at = ticket.used_at
+        original_updated_at = ticket.updated_at
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertIsNotNone(original_used_at)
+
+        cancel_reservation(self.student, reservation.pk)
+
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.USED)
+        self.assertEqual(ticket.used_at, original_used_at)
+        self.assertEqual(ticket.updated_at, original_updated_at)
+
+    def test_cancel_reservation_ticket_failure_rolls_back_all_changes(self):
+        event = self.create_event()
+        category = self.create_category(event)
+        reservation = create_reservation(
+            self.student,
+            event.pk,
+            category.pk,
+        )
+        ticket = Ticket.objects.get(reservation=reservation)
+
+        with patch.object(
+            Ticket,
+            "save",
+            side_effect=RuntimeError("ticket invalidation failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                cancel_reservation(self.student, reservation.pk)
+
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertIsNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
+
     def test_other_student_cannot_cancel_reservation(self):
         event = self.create_event()
         category = self.create_category(event)
@@ -4806,13 +5441,17 @@ class ReservationServiceTests(TestCase):
             event.pk,
             category.pk,
         )
+        ticket = Ticket.objects.get(reservation=reservation)
 
         with self.assertRaises(ReservationPermissionError):
             cancel_reservation(self.other_student, reservation.pk)
 
         reservation.refresh_from_db()
+        ticket.refresh_from_db()
         self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
         self.assertIsNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
 
     def test_organizer_cannot_cancel_reservation(self):
         event = self.create_event()
@@ -4822,13 +5461,17 @@ class ReservationServiceTests(TestCase):
             event.pk,
             category.pk,
         )
+        ticket = Ticket.objects.get(reservation=reservation)
 
         with self.assertRaises(ReservationPermissionError):
             cancel_reservation(self.organizer, reservation.pk)
 
         reservation.refresh_from_db()
+        ticket.refresh_from_db()
         self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
         self.assertIsNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
 
     def test_inactive_student_cannot_cancel_reservation(self):
         event = self.create_event()
@@ -4838,12 +5481,16 @@ class ReservationServiceTests(TestCase):
             event.pk,
             category.pk,
         )
+        ticket = Ticket.objects.get(reservation=reservation)
 
         with self.assertRaises(ReservationPermissionError):
             cancel_reservation(self.inactive_student, reservation.pk)
 
         reservation.refresh_from_db()
+        ticket.refresh_from_db()
         self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
 
     def test_already_cancelled_reservation_cannot_be_cancelled_again(self):
         event = self.create_event()
@@ -5465,6 +6112,14 @@ class ReservationAPITests(TestCase):
         first = Reservation.objects.get(pk=first_id)
         self.assertEqual(first.status, Reservation.Status.CANCELLED)
         self.assertEqual(Reservation.objects.count(), 2)
+        first_ticket = Ticket.objects.get(reservation=first)
+        second = Reservation.objects.get(pk=second_response.data["id"])
+        second_ticket = Ticket.objects.get(reservation=second)
+        self.assertEqual(first_ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(first_ticket.used_at)
+        self.assertEqual(second_ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(second_ticket.used_at)
+        self.assertEqual(Ticket.objects.count(), 2)
 
     def test_student_sees_only_own_reservations(self):
         own_reservation = create_reservation(
@@ -5636,6 +6291,9 @@ class ReservationAPITests(TestCase):
         self.assertTrue(
             Reservation.objects.filter(pk=reservation.pk).exists()
         )
+        ticket = Ticket.objects.get(reservation=reservation)
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
 
     def test_other_student_cannot_cancel_reservation(self):
         reservation = create_reservation(
@@ -5643,6 +6301,7 @@ class ReservationAPITests(TestCase):
             self.published_event.pk,
             self.published_category.pk,
         )
+        ticket = Ticket.objects.get(reservation=reservation)
 
         response = self.client_for(self.other_student).post(
             self.cancel_url(reservation)
@@ -5651,8 +6310,11 @@ class ReservationAPITests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIn("detail", response.data)
         reservation.refresh_from_db()
+        ticket.refresh_from_db()
         self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
         self.assertIsNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
 
     def test_organizer_cannot_cancel_reservation(self):
         reservation = create_reservation(
@@ -5660,6 +6322,7 @@ class ReservationAPITests(TestCase):
             self.published_event.pk,
             self.published_category.pk,
         )
+        ticket = Ticket.objects.get(reservation=reservation)
 
         response = self.client_for(self.organizer).post(
             self.cancel_url(reservation)
@@ -5668,8 +6331,11 @@ class ReservationAPITests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIn("detail", response.data)
         reservation.refresh_from_db()
+        ticket.refresh_from_db()
         self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
         self.assertIsNone(reservation.cancelled_at)
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(ticket.used_at)
 
     def test_second_cancellation_returns_409(self):
         reservation = create_reservation(
@@ -5681,12 +6347,16 @@ class ReservationAPITests(TestCase):
         first_response = client.post(self.cancel_url(reservation))
         self.assertEqual(first_response.status_code, 200)
         first_cancelled_at = first_response.data["cancelled_at"]
+        ticket = Ticket.objects.get(reservation=reservation)
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        original_ticket_updated_at = ticket.updated_at
 
         second_response = client.post(self.cancel_url(reservation))
 
         self.assertEqual(second_response.status_code, 409)
         self.assertIn("detail", second_response.data)
         reservation.refresh_from_db()
+        ticket.refresh_from_db()
         self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
         self.assertIsNotNone(first_cancelled_at)
         self.assertEqual(
@@ -5695,6 +6365,9 @@ class ReservationAPITests(TestCase):
                 first_cancelled_at.replace("Z", "+00:00")
             ),
         )
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+        self.assertEqual(ticket.updated_at, original_ticket_updated_at)
 
     def test_cancelling_nonexistent_reservation_returns_404(self):
         response = self.client_for(self.student).post(
@@ -5725,6 +6398,18 @@ class ReservationAPITests(TestCase):
             format="json",
         )
         self.assertEqual(second_response.status_code, 201)
+        first_reservation = Reservation.objects.get(
+            pk=first_response.data["id"]
+        )
+        second_reservation = Reservation.objects.get(
+            pk=second_response.data["id"]
+        )
+        first_ticket = Ticket.objects.get(reservation=first_reservation)
+        second_ticket = Ticket.objects.get(reservation=second_reservation)
+        self.assertEqual(first_ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(first_ticket.used_at)
+        self.assertEqual(second_ticket.status, Ticket.Status.VALID)
+        self.assertIsNone(second_ticket.used_at)
         self.assertEqual(
             Reservation.objects.filter(
                 category=category,
@@ -6952,18 +7637,22 @@ class TicketScanServiceTests(TicketScanTestsBase):
         self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
         self.assertIsNone(ticket.used_at)
 
-    def test_scan_ticket_cancelled_reservation_with_valid_ticket(self):
+    def test_scan_ticket_cancelled_reservation_returns_cancelled(self):
         cancel_reservation(self.student, self.reservation_id)
         self.assertEqual(
             self.get_reservation().status,
             Reservation.Status.CANCELLED,
         )
-        self.assert_ticket_untouched()
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
 
         result = scan_ticket(self.organizer, self.payload)
 
         self.assertEqual(result, TicketScanResult.CANCELLED)
-        self.assert_ticket_untouched()
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
 
     def test_scan_ticket_cancelled_event_with_valid_ticket(self):
         self.cancel_event()
@@ -7173,7 +7862,9 @@ class TicketScanAPITests(TicketScanTestsBase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, {"result": "CANCELLED"})
-        self.assert_ticket_untouched()
+        ticket = self.get_ticket()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
 
     def test_cancelled_event_returns_cancelled(self):
         self.cancel_event()
@@ -7638,7 +8329,7 @@ class ReservationTicketAPITests(TestCase):
     def test_cancelled_reservation_does_not_return_usable_qr_payload(self):
         cancel_reservation(self.student, self.reservation_id)
         ticket = self.get_ticket()
-        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
         would_be_payload = generate_ticket_qr_payload(ticket)
         before_count = Ticket.objects.count()
 
@@ -7647,7 +8338,7 @@ class ReservationTicketAPITests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["status"], Ticket.Status.VALID)
+        self.assertEqual(response.data["status"], Ticket.Status.CANCELLED)
         self.assertIsNone(response.data["qr_payload"])
         self.assertNotIn(
             would_be_payload,
@@ -7657,7 +8348,7 @@ class ReservationTicketAPITests(TestCase):
         self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
         self.assertIsNotNone(reservation.cancelled_at)
         ticket.refresh_from_db()
-        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
         self.assertIsNone(ticket.used_at)
         self.assertEqual(Ticket.objects.count(), before_count)
 
