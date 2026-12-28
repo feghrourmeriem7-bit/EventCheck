@@ -3646,6 +3646,135 @@ class TicketCategoryAPITests(TestCase):
             TicketCategory.objects.filter(pk=category.pk).exists()
         )
 
+    def test_organizer_can_delete_category_without_reservations(self):
+        event = self.published_own
+        referenced = self.create_category(
+            event,
+            TicketCategory.CategoryType.STANDARD,
+            total_quota=5,
+        )
+        unreferenced = self.create_category(
+            event,
+            TicketCategory.CategoryType.STAFF,
+            total_quota=5,
+        )
+        reservation = self.create_confirmed_reservations(
+            event,
+            referenced,
+            1,
+        )[0]
+        ticket = Ticket.objects.get(reservation=reservation)
+
+        response = self.client_for(self.organizer).delete(
+            self.category_url(event, unreferenced)
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertIsNone(response.data)
+        self.assertEqual(response.content, b"")
+        self.assertFalse(
+            TicketCategory.objects.filter(pk=unreferenced.pk).exists()
+        )
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=referenced.pk).exists()
+        )
+        self.assertTrue(Reservation.objects.filter(pk=reservation.pk).exists())
+        self.assertTrue(Ticket.objects.filter(pk=ticket.pk).exists())
+
+    def test_organizer_cannot_delete_category_referenced_by_reservation(self):
+        event = self.published_own
+        category = self.create_category(event, total_quota=5)
+        reservation = self.create_confirmed_reservations(
+            event,
+            category,
+            1,
+        )[0]
+        ticket = Ticket.objects.get(reservation=reservation)
+
+        response = self.client_for(self.organizer).delete(
+            self.category_url(event, category)
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.data,
+            {
+                "detail": (
+                    "This ticket category cannot be deleted because it is "
+                    "referenced by existing reservations."
+                )
+            },
+        )
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CONFIRMED)
+        self.assertEqual(reservation.category_id, category.pk)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.VALID)
+        self.assertEqual(ticket.reservation_id, reservation.pk)
+        self.assertIsNone(ticket.used_at)
+        self.assertTrue(Event.objects.filter(pk=event.pk).exists())
+
+    def test_organizer_cannot_delete_category_of_cancelled_reservation(self):
+        event = self.published_own
+        category = self.create_category(event, total_quota=5)
+        reservation = self.create_confirmed_reservations(
+            event,
+            category,
+            1,
+        )[0]
+        ticket = Ticket.objects.get(reservation=reservation)
+        cancel_reservation(self.student, reservation.pk)
+        reservation.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+
+        response = self.client_for(self.organizer).delete(
+            self.category_url(event, category)
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertIsNotNone(reservation.cancelled_at)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.CANCELLED)
+        self.assertIsNone(ticket.used_at)
+
+    def test_protected_category_deletion_preserves_role_and_ownership(self):
+        event = self.published_own
+        category = self.create_category(event, total_quota=5)
+        reservation = self.create_confirmed_reservations(
+            event,
+            category,
+            1,
+        )[0]
+        ticket = Ticket.objects.get(reservation=reservation)
+        url = self.category_url(event, category)
+
+        anonymous_response = self.client_for().delete(url)
+        student_response = self.client_for(self.student).delete(url)
+        other_organizer_response = self.client_for(
+            self.other_organizer
+        ).delete(url)
+
+        self.assertEqual(anonymous_response.status_code, 401)
+        self.assertEqual(student_response.status_code, 403)
+        self.assertIn("detail", student_response.data)
+        self.assertEqual(other_organizer_response.status_code, 404)
+        self.assertIn("detail", other_organizer_response.data)
+        self.assertTrue(
+            TicketCategory.objects.filter(pk=category.pk).exists()
+        )
+        self.assertTrue(Reservation.objects.filter(pk=reservation.pk).exists())
+        self.assertTrue(Ticket.objects.filter(pk=ticket.pk).exists())
+
     def test_organizer_cannot_access_another_organizers_unpublished_event(self):
         category = self.create_category(
             self.draft_other,

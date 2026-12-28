@@ -6,6 +6,7 @@ from django.core.exceptions import (
     ValidationError as DjangoValidationError,
 )
 from django.db import IntegrityError, transaction
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from .models import Event, Reservation, Ticket, TicketCategory
@@ -419,6 +420,17 @@ class ReservationTicketSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
+    @extend_schema_field(
+        {
+            "type": "string",
+            "nullable": True,
+            "description": (
+                "Signed `<uuid>.<64-char HMAC-SHA256 hex>` QR payload when "
+                "the ticket is presentable; null for cancelled tickets, "
+                "cancelled reservations, or cancelled events."
+            ),
+        }
+    )
     def get_qr_payload(self, ticket):
         reservation = (self.context or {}).get("reservation")
         if reservation is None:

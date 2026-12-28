@@ -1,6 +1,8 @@
 Django==6.1.4
+django-cors-headers==4.9.0
 djangorestframework==3.18.3
 djangorestframework-simplejwt==5.5.1
+drf-spectacular==0.30.0
 python-dotenv==1.2.4
 
 # PostgreSQL driver. Required when DATABASE_URL or DB_* selects the postgresql engine.

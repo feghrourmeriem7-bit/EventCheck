@@ -3,8 +3,16 @@ from datetime import datetime
 
 from django.db import transaction
 from django.db.models import Q
+from django.db.models.deletion import ProtectedError
 from django.shortcuts import get_object_or_404
-from rest_framework import status
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiResponse,
+    extend_schema,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
@@ -39,12 +47,232 @@ from .services import (
 )
 from .ticket_services import (
     TicketScanPermissionError,
+    TicketScanResult,
     scan_ticket,
 )
 from .weather_services import get_event_weather
 
 
 _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_EVENT_ERROR_DETAIL = inline_serializer(
+    "EventErrorDetail",
+    {"detail": serializers.CharField()},
+)
+
+_EVENT_JWT_AUTH_ERROR_SCHEMA = {
+    "type": "object",
+    "description": (
+        "Missing credentials return only detail. Invalid or malformed Bearer "
+        "tokens also include code, and invalid tokens may include messages."
+    ),
+    "properties": {
+        "detail": {"type": "string"},
+        "code": {"type": "string"},
+        "messages": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "token_class": {"type": "string"},
+                    "token_type": {"type": "string"},
+                    "message": {"type": "string"},
+                },
+                "required": ["token_class", "token_type", "message"],
+            },
+        },
+    },
+    "required": ["detail"],
+}
+
+_PAGINATED_EVENTS_RESPONSE = inline_serializer(
+    "PaginatedEventsResponse",
+    {
+        "count": serializers.IntegerField(),
+        "next": serializers.URLField(allow_null=True),
+        "previous": serializers.URLField(allow_null=True),
+        "results": EventSerializer(many=True),
+    },
+)
+
+_EVENT_LIST_PARAMETERS = [
+    OpenApiParameter(
+        name="search",
+        type=OpenApiTypes.STR,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description="Case-insensitive substring match on event title.",
+    ),
+    OpenApiParameter(
+        name="city",
+        type=OpenApiTypes.STR,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description="Case-insensitive exact match on event city.",
+    ),
+    OpenApiParameter(
+        name="date_from",
+        type=OpenApiTypes.DATE,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description="Minimum event start date (YYYY-MM-DD).",
+    ),
+    OpenApiParameter(
+        name="date_to",
+        type=OpenApiTypes.DATE,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description=(
+            "Maximum event start date (YYYY-MM-DD). Must be on or after "
+            "date_from."
+        ),
+    ),
+    OpenApiParameter(
+        name="status",
+        type=OpenApiTypes.STR,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        enum=list(Event.Status.values),
+        description="Filter by event status.",
+    ),
+    OpenApiParameter(
+        name="page",
+        type=OpenApiTypes.INT,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        default=1,
+        description="1-based page number (default 1).",
+    ),
+    OpenApiParameter(
+        name="page_size",
+        type=OpenApiTypes.INT,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        default=10,
+        description="Number of events per page (default 10, maximum 50).",
+    ),
+]
+
+_WEATHER_FORECAST_DAY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "date": {"type": "string", "format": "date"},
+        "weather_code": {"type": "integer"},
+        "temperature_max_c": {"type": "number"},
+        "temperature_min_c": {"type": "number"},
+        "precipitation_probability_max_percent": {"type": "number"},
+        "precipitation_sum_mm": {"type": "number"},
+        "wind_speed_max_kmh": {"type": "number"},
+        "wind_gusts_max_kmh": {"type": "number"},
+        "uv_index_max": {"type": "number"},
+    },
+    "required": [
+        "date",
+        "weather_code",
+        "temperature_max_c",
+        "temperature_min_c",
+        "precipitation_probability_max_percent",
+        "precipitation_sum_mm",
+        "wind_speed_max_kmh",
+        "wind_gusts_max_kmh",
+        "uv_index_max",
+    ],
+}
+
+_WEATHER_RESPONSE_SCHEMA = {
+    "oneOf": [
+        {
+            "type": "object",
+            "properties": {
+                "available": {"type": "boolean", "enum": [True]},
+                "timezone": {"type": "string"},
+                "forecast": {
+                    "type": "array",
+                    "items": _WEATHER_FORECAST_DAY_SCHEMA,
+                },
+                "attribution": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "url": {"type": "string", "format": "uri"},
+                    },
+                    "required": ["text", "url"],
+                },
+            },
+            "required": [
+                "available",
+                "timezone",
+                "forecast",
+                "attribution",
+            ],
+        },
+        {
+            "type": "object",
+            "properties": {
+                "available": {"type": "boolean", "enum": [False]},
+                "reason": {
+                    "type": "string",
+                    "enum": [
+                        "INDOOR_EVENT",
+                        "MISSING_COORDINATES",
+                        "INVALID_COORDINATES",
+                        "EVENT_NOT_ACTIVE",
+                        "OUTSIDE_FORECAST_WINDOW",
+                        "WEATHER_UNAVAILABLE",
+                    ],
+                },
+            },
+            "required": ["available", "reason"],
+        },
+    ],
+}
+
+_TICKET_SCAN_RESPONSE = inline_serializer(
+    "TicketScanResponse",
+    {
+        "result": serializers.ChoiceField(
+            choices=[
+                (
+                    TicketScanResult.ACCEPTED,
+                    "Ticket accepted and marked as USED.",
+                ),
+                (
+                    TicketScanResult.ALREADY_USED,
+                    "Ticket was already used; first scan timestamp is preserved.",
+                ),
+                (
+                    TicketScanResult.INVALID,
+                    "Payload is malformed, has an invalid signature, or references a ticket not owned by this organizer.",
+                ),
+                (
+                    TicketScanResult.CANCELLED,
+                    "Ticket, reservation, or event is cancelled.",
+                ),
+            ]
+        ),
+    },
+)
+
+
+def _detail_error_response(description):
+    return OpenApiResponse(
+        description=description,
+        response=_EVENT_ERROR_DETAIL,
+    )
+
+
+def _authentication_error_response(description):
+    return OpenApiResponse(
+        description=description,
+        response=_EVENT_JWT_AUTH_ERROR_SCHEMA,
+    )
+
+
+def _validation_error_response(description):
+    return OpenApiResponse(
+        description=description,
+        response=OpenApiTypes.OBJECT,
+    )
 
 
 class EventPagination(PageNumberPagination):
@@ -206,6 +434,55 @@ def _transition_event_status(
         )
 
 
+@extend_schema(
+    methods=["GET"],
+    operation_id="events_list",
+    tags=["Events"],
+    summary="List visible events",
+    description=(
+        "List events visible to the authenticated user. STUDENT users see "
+        "only PUBLISHED events; ORGANIZER users see PUBLISHED events plus "
+        "events they organize. Results are ordered by start date and id."
+    ),
+    parameters=_EVENT_LIST_PARAMETERS,
+    responses={
+        200: _PAGINATED_EVENTS_RESPONSE,
+        400: _validation_error_response(
+            description=(
+                "Invalid pagination, date, or status query parameter."
+            )
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+    },
+)
+@extend_schema(
+    methods=["POST"],
+    operation_id="events_create",
+    tags=["Events"],
+    summary="Create an event",
+    description=(
+        "Create an event as the authenticated ORGANIZER. New events start "
+        "in DRAFT status. Protected fields are rejected if supplied."
+    ),
+    request=EventCreateSerializer,
+    responses={
+        201: EventSerializer,
+        400: _validation_error_response(
+            description=(
+                "Invalid event data or protected field supplied. Protected "
+                "fields are organizer, status, id, created_at, and updated_at."
+            )
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+    },
+)
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def event_list_create(request):
@@ -233,6 +510,82 @@ def event_list_create(request):
     )
 
 
+@extend_schema(
+    methods=["GET"],
+    operation_id="events_retrieve",
+    tags=["Events"],
+    summary="Retrieve an event",
+    description=(
+        "Retrieve a visible event. STUDENT users can retrieve PUBLISHED "
+        "events; ORGANIZER users can also retrieve events they organize in "
+        "any status."
+    ),
+    responses={
+        200: EventSerializer,
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        404: _detail_error_response(
+            "Event not found or not visible to the authenticated user."
+        ),
+    },
+)
+@extend_schema(
+    methods=["PUT"],
+    operation_id="events_update",
+    tags=["Events"],
+    summary="Update an event",
+    description=(
+        "Update an event owned by the authenticated ORGANIZER. Ownership "
+        "and status cannot be changed, and protected fields are rejected. "
+        "Optional fields omitted from the request are left unchanged."
+    ),
+    request=EventUpdateSerializer,
+    responses={
+        200: EventSerializer,
+        400: _validation_error_response(
+            description="Invalid event data or protected field supplied."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER or does not own the "
+            "event."
+        ),
+        404: _detail_error_response(
+            "Event not found or not visible to the authenticated user."
+        ),
+    },
+)
+@extend_schema(
+    methods=["PATCH"],
+    operation_id="events_partial_update",
+    tags=["Events"],
+    summary="Partially update an event",
+    description=(
+        "Partially update an event owned by the authenticated ORGANIZER. "
+        "Ownership and status cannot be changed, and protected fields are "
+        "rejected."
+    ),
+    request=EventUpdateSerializer,
+    responses={
+        200: EventSerializer,
+        400: _validation_error_response(
+            description="Invalid event data or protected field supplied."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER or does not own the "
+            "event."
+        ),
+        404: _detail_error_response(
+            "Event not found or not visible to the authenticated user."
+        ),
+    },
+)
 @api_view(["GET", "PUT", "PATCH"])
 @permission_classes([IsAuthenticated])
 def event_detail(request, pk):
@@ -259,6 +612,34 @@ def event_detail(request, pk):
     )
 
 
+@extend_schema(
+    operation_id="events_weather_retrieve",
+    tags=["Events"],
+    summary="Get weather availability for an event",
+    description=(
+        "Return weather availability for a visible event. Available forecasts "
+        "include daily Open-Meteo values for up to seven local calendar days "
+        "within the event range. Ineligible events (indoor, missing or invalid "
+        "coordinates, cancelled or completed, or outside the forecast window) "
+        "and provider failures return HTTP 200 with available=false and a "
+        "reason."
+    ),
+    responses={
+        200: OpenApiResponse(
+            description=(
+                "Weather forecast when available, otherwise an availability "
+                "reason."
+            ),
+            response=_WEATHER_RESPONSE_SCHEMA,
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        404: _detail_error_response(
+            "Event not found or not visible to the authenticated user."
+        ),
+    },
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def event_weather(request, pk):
@@ -270,6 +651,32 @@ def event_weather(request, pk):
     )
 
 
+@extend_schema(
+    operation_id="events_publish",
+    tags=["Events"],
+    summary="Publish a draft event",
+    description=(
+        "Transition a DRAFT event owned by the authenticated ORGANIZER to "
+        "PUBLISHED."
+    ),
+    request=None,
+    responses={
+        200: EventSerializer,
+        400: _detail_error_response(
+            "Event is already PUBLISHED or cannot be published from its "
+            "current status."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event not found or not owned by the authenticated organizer."
+        ),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def event_publish(request, pk):
@@ -283,6 +690,33 @@ def event_publish(request, pk):
     )
 
 
+@extend_schema(
+    operation_id="events_cancel",
+    tags=["Events"],
+    summary="Cancel an event",
+    description=(
+        "Cancel a DRAFT or PUBLISHED event owned by the authenticated "
+        "ORGANIZER. Confirmed reservations are cancelled and valid tickets "
+        "are invalidated."
+    ),
+    request=None,
+    responses={
+        200: EventSerializer,
+        400: _detail_error_response(
+            "Event is already CANCELLED or cannot be cancelled from its "
+            "current status."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event not found or not owned by the authenticated organizer."
+        ),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def event_cancel(request, pk):
@@ -296,6 +730,32 @@ def event_cancel(request, pk):
     )
 
 
+@extend_schema(
+    operation_id="events_complete",
+    tags=["Events"],
+    summary="Complete an event",
+    description=(
+        "Transition a PUBLISHED event owned by the authenticated ORGANIZER "
+        "to COMPLETED."
+    ),
+    request=None,
+    responses={
+        200: EventSerializer,
+        400: _detail_error_response(
+            "Event is already COMPLETED or cannot be completed from its "
+            "current status."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event not found or not owned by the authenticated organizer."
+        ),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def event_complete(request, pk):
@@ -309,6 +769,31 @@ def event_complete(request, pk):
     )
 
 
+@extend_schema(
+    operation_id="events_delete",
+    tags=["Events"],
+    summary="Delete a draft event",
+    description=(
+        "Delete a DRAFT event owned by the authenticated ORGANIZER. "
+        "Non-draft events cannot be deleted."
+    ),
+    request=None,
+    responses={
+        204: OpenApiResponse(description="Event deleted; no response body."),
+        400: _detail_error_response(
+            "Event is not in DRAFT status and cannot be deleted."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event not found or not owned by the authenticated organizer."
+        ),
+    },
+)
 @api_view(["DELETE"])
 @permission_classes([IsAuthenticated])
 def event_delete(request, pk):
@@ -344,6 +829,55 @@ def _require_organizer_for_categories(user):
         )
 
 
+@extend_schema(
+    methods=["GET"],
+    operation_id="events_categories_list",
+    tags=["Ticket categories"],
+    summary="List ticket categories for an event",
+    description=(
+        "List free ticket categories for a visible event, ordered by "
+        "category_type and id."
+    ),
+    responses={
+        200: TicketCategorySerializer(many=True),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        404: _detail_error_response(
+            "Event not found or not visible to the authenticated user."
+        ),
+    },
+)
+@extend_schema(
+    methods=["POST"],
+    operation_id="events_categories_create",
+    tags=["Ticket categories"],
+    summary="Create a ticket category",
+    description=(
+        "Create a free ticket category for an event owned by the "
+        "authenticated ORGANIZER. Only one category of each type is allowed "
+        "per event. Protected fields are rejected if supplied."
+    ),
+    request=TicketCategoryCreateSerializer,
+    responses={
+        201: TicketCategorySerializer,
+        400: _validation_error_response(
+            description=(
+                "Invalid category data, duplicate category type, or "
+                "protected field supplied."
+            )
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event not found or not owned by the authenticated organizer."
+        ),
+    },
+)
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def ticket_category_list_create(request, event_id):
@@ -378,6 +912,88 @@ def ticket_category_list_create(request, event_id):
         )
 
 
+@extend_schema(
+    methods=["GET"],
+    operation_id="events_categories_retrieve",
+    tags=["Ticket categories"],
+    summary="Retrieve a ticket category",
+    description=(
+        "Retrieve a ticket category belonging to a visible event."
+    ),
+    responses={
+        200: TicketCategorySerializer,
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        404: _detail_error_response(
+            "Event or ticket category not found or not visible to the "
+            "authenticated user."
+        ),
+    },
+)
+@extend_schema(
+    methods=["PATCH"],
+    operation_id="events_categories_partial_update",
+    tags=["Ticket categories"],
+    summary="Partially update a ticket category",
+    description=(
+        "Update category_type or total_quota of a category on an event "
+        "owned by the authenticated ORGANIZER. Total quota cannot be reduced "
+        "below the number of confirmed reservations. Protected fields are "
+        "rejected if supplied."
+    ),
+    request=TicketCategoryUpdateSerializer,
+    responses={
+        200: TicketCategorySerializer,
+        400: _validation_error_response(
+            description=(
+                "Invalid category data, duplicate category type, quota below "
+                "confirmed reservations, or protected field supplied."
+            )
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event or ticket category not found, or the event is not owned "
+            "by the authenticated organizer."
+        ),
+    },
+)
+@extend_schema(
+    methods=["DELETE"],
+    operation_id="events_categories_delete",
+    tags=["Ticket categories"],
+    summary="Delete a ticket category",
+    description=(
+        "Delete a ticket category from an event owned by the authenticated "
+        "ORGANIZER. A category referenced by existing reservations cannot "
+        "be deleted."
+    ),
+    request=None,
+    responses={
+        204: OpenApiResponse(
+            description="Ticket category deleted; no response body."
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an ORGANIZER."
+        ),
+        404: _detail_error_response(
+            "Event or ticket category not found, or the event is not owned "
+            "by the authenticated organizer."
+        ),
+        409: _detail_error_response(
+            "Ticket category is referenced by existing reservations and "
+            "cannot be deleted."
+        ),
+    },
+)
 @api_view(["GET", "PATCH", "DELETE"])
 @permission_classes([IsAuthenticated])
 def ticket_category_detail(request, event_id, category_id):
@@ -410,7 +1026,18 @@ def ticket_category_detail(request, event_id, category_id):
             event=event,
         )
         if request.method == "DELETE":
-            category.delete()
+            try:
+                category.delete()
+            except ProtectedError:
+                return Response(
+                    {
+                        "detail": (
+                            "This ticket category cannot be deleted because "
+                            "it is referenced by existing reservations."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
             return Response(status=status.HTTP_204_NO_CONTENT)
 
         serializer = TicketCategoryUpdateSerializer(
@@ -450,6 +1077,43 @@ def _reservation_error_response(exc):
     raise exc
 
 
+@extend_schema(
+    operation_id="events_reservations_create",
+    tags=["Reservations"],
+    summary="Create a reservation",
+    description=(
+        "Create a free reservation and issue one ticket for the "
+        "authenticated STUDENT. The event must be PUBLISHED and open for "
+        "reservations, and the category must belong to the event with "
+        "remaining quota. A student may have only one active reservation "
+        "per event. Protected and unknown fields are rejected."
+    ),
+    request=ReservationCreateSerializer,
+    responses={
+        201: ReservationSerializer,
+        400: _validation_error_response(
+            description=(
+                "Invalid request data (including an unknown category_id), or "
+                "a reservation business-rule validation error such as an "
+                "unpublished event, closed registration, or a category that "
+                "does not belong to the event."
+            )
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an active STUDENT."
+        ),
+        404: _detail_error_response(
+            "Event not found, or the ticket category no longer exists."
+        ),
+        409: _detail_error_response(
+            "The student already has an active reservation for this event, "
+            "or the category has no remaining quota."
+        ),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def reservation_create(request, event_id):
@@ -471,6 +1135,23 @@ def reservation_create(request, event_id):
     )
 
 
+@extend_schema(
+    operation_id="reservations_list",
+    tags=["Reservations"],
+    summary="List the authenticated student's reservations",
+    description=(
+        "List the authenticated STUDENT's reservations, newest first."
+    ),
+    responses={
+        200: ReservationSerializer(many=True),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an active STUDENT."
+        ),
+    },
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def reservation_list(request):
@@ -487,6 +1168,26 @@ def reservation_list(request):
     )
 
 
+@extend_schema(
+    operation_id="reservations_retrieve",
+    tags=["Reservations"],
+    summary="Retrieve a reservation",
+    description=(
+        "Retrieve one of the authenticated STUDENT's reservations."
+    ),
+    responses={
+        200: ReservationSerializer,
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an active STUDENT."
+        ),
+        404: _detail_error_response(
+            "Reservation not found or not owned by the authenticated student."
+        ),
+    },
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def reservation_detail(request, reservation_id):
@@ -503,6 +1204,32 @@ def reservation_detail(request, reservation_id):
     )
 
 
+@extend_schema(
+    operation_id="reservations_ticket_retrieve",
+    tags=["Reservations"],
+    summary="Retrieve a reservation's ticket and QR payload",
+    description=(
+        "Retrieve the single ticket for one of the authenticated STUDENT's "
+        "reservations. qr_payload is a signed "
+        "`<uuid>.<64-character HMAC-SHA256 hex>` value when the ticket is "
+        "VALID or USED, the reservation is CONFIRMED, and the event is not "
+        "CANCELLED; otherwise qr_payload is null. The signing secret is "
+        "never exposed."
+    ),
+    responses={
+        200: ReservationTicketSerializer,
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an active STUDENT."
+        ),
+        404: _detail_error_response(
+            "Reservation not found, not owned by the authenticated student, "
+            "or has no ticket."
+        ),
+    },
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def reservation_ticket(request, reservation_id):
@@ -522,6 +1249,31 @@ def reservation_ticket(request, reservation_id):
     return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+@extend_schema(
+    operation_id="reservations_cancel",
+    tags=["Reservations"],
+    summary="Cancel a reservation",
+    description=(
+        "Cancel a CONFIRMED reservation owned by the authenticated STUDENT. "
+        "Any VALID ticket for the reservation is invalidated."
+    ),
+    request=None,
+    responses={
+        200: ReservationSerializer,
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an active STUDENT or does not "
+            "own the reservation."
+        ),
+        404: _detail_error_response("Reservation not found."),
+        409: _detail_error_response(
+            "Reservation is not CONFIRMED or changed concurrently, so it "
+            "cannot be cancelled."
+        ),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def reservation_cancel(request, reservation_id):
@@ -547,6 +1299,35 @@ def _require_organizer_for_tickets(user):
         )
 
 
+@extend_schema(
+    operation_id="tickets_scan",
+    tags=["Tickets"],
+    summary="Scan a signed QR ticket",
+    description=(
+        "Validate and consume a signed QR ticket as an active ORGANIZER. "
+        "ACCEPTED marks a VALID ticket as USED; ALREADY_USED leaves the "
+        "first scan timestamp unchanged; CANCELLED means the ticket, "
+        "reservation, or event is cancelled; INVALID means the payload is "
+        "malformed, has an invalid signature, or does not reference a ticket "
+        "owned by the event of the authenticated organizer. Invalid and "
+        "already-used scans do not modify ticket state."
+    ),
+    request=TicketScanSerializer,
+    responses={
+        200: _TICKET_SCAN_RESPONSE,
+        400: _validation_error_response(
+            description=(
+                "Missing, blank, or non-string qr_payload, or malformed JSON."
+            )
+        ),
+        401: _authentication_error_response(
+            "Authentication credentials were not provided or are invalid."
+        ),
+        403: _detail_error_response(
+            "The authenticated user is not an active ORGANIZER."
+        ),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def ticket_scan(request):
